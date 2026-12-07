@@ -18,7 +18,18 @@ type Realm = {
 	addr: string, rid: string, title: string, changed: string,
 	open: { Case }?, abandoned: { Case }?, error: string?, mine: { Mine }?, mine_error: string?,
 }
-type Detail = { realm: string, n: number, title: string, ledger: string?, said: string?, error: string? }
+-- One thing said or done in a case, as iskron.mjs parses `history`: names are short, seats dropped.
+type Said = {
+	i: number, at: string, from: string?, to: string?, event: string?, body: string?,
+	record: { key: string, text: string, verdict: string }?,
+}
+type CaseView = {
+	title: string?, status: string?, lead: string?, members: { string }, waiting: string?, nodes: { string },
+	roles: { [string]: string }, notes: { string }, said: { Said },
+}
+type Detail = {
+	realm: string, n: number, title: string, ledger: string?, said: string?, view: CaseView?, error: string?,
+}
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
@@ -45,6 +56,8 @@ local cases_at: string? = nil
 local cases_busy = false
 local detail: Detail? = nil
 local show_abandoned: { [string]: boolean } = {}
+-- A case reads newest first: what it is at now matters most when you open it.
+local newest_first = true
 local polling = false
 
 local function canvas_pane(cx: WindowCx): number?
@@ -75,8 +88,8 @@ local function short_path(p: string): string
 	return p
 end
 
--- "2026-12-07T12:40:30.041Z" (UTC) → local "13:40" today, or "07.12" for older days.
-local function when(iso: string?): string
+-- "2026-12-07T12:40:30.041Z" (UTC) → local "13:40" today, or "07.12" for older days ("07.12 13:40" with_time).
+local function when(iso: string?, with_time: boolean?): string
 	if not iso then
 		return ""
 	end
@@ -94,7 +107,7 @@ local function when(iso: string?): string
 	if os.date("%Y-%m-%d", at) == os.date("%Y-%m-%d", now) then
 		return os.date("%H:%M", at) :: string
 	end
-	return os.date("%d.%m", at) :: string
+	return os.date(if with_time then "%d.%m %H:%M" else "%d.%m", at) :: string
 end
 
 -- Words the harness's own command line carries, so a bridge session can be matched to a Tern pane.
@@ -373,15 +386,111 @@ local function text_block(text: string): Node
 	return ui.lines(lines)
 end
 
+local VERDICT_TONE: { [string]: string } = { ok = "success", partial = "warning", bad = "warning" }
+
+local function person(v: CaseView, name: string): { Span }
+	local spans = { ui.span(name, "strong") }
+	local role = v.roles[name]
+	if role then
+		table.insert(spans, ui.span("  " .. role, "muted"))
+	end
+	return spans
+end
+
+-- The case's title, then where it stands: state, who leads, who else is in, who is awaited, its nodes.
+local function case_head(d: Detail, v: CaseView): Node
+	local items: { { Spans } } = {}
+	if v.status then
+		table.insert(items, { "состояние", ui.span(v.status, if v.status == "открыто" then "accent" else "muted") })
+	end
+	if v.lead then
+		table.insert(items, { "ведёт", person(v, v.lead) })
+	end
+	local first = true
+	for _, m in v.members do
+		if m ~= v.lead then
+			table.insert(items, { if first then "в деле" else "", person(v, m) })
+			first = false
+		end
+	end
+	if v.waiting then
+		table.insert(items, { "ждут", ui.span(v.waiting, "warning") })
+	end
+	if #v.nodes > 0 then
+		table.insert(items, { "узлы", table.concat(v.nodes, ", ") })
+	end
+	local children: { Node } = { ui.kv(items) }
+	local notes: { Node } = {}
+	for _, line in v.notes do
+		table.insert(notes, ui.text(ui.span(line, "muted")))
+	end
+	if #notes > 0 then
+		table.insert(children, ui.lines(notes))
+	end
+	local head: { Span } = { ui.span("№" .. tostring(d.n) .. "  ", "accent"), ui.span(v.title or d.title, "strong") }
+	table.insert(head, ui.span("  " .. d.realm, "muted"))
+	return ui.card(head, children)
+end
+
+-- What was said, as a conversation: each message a card with its text as markdown; entries, invitations and
+-- other bare events between messages stay one quiet line each.
+local function said_view(v: CaseView): { Node }
+	local items: { Node } = {}
+	local quiet: { Node } = {}
+	local function flush()
+		if #quiet > 0 then
+			table.insert(items, ui.lines(quiet))
+			quiet = {}
+		end
+	end
+	local n = #v.said
+	for k = 1, n do
+		local e = v.said[if newest_first then n + 1 - k else k]
+		local stamp = when(e.at, true) .. "  "
+		if e.body or e.record then
+			flush()
+			local head: { Span } = { ui.span(stamp, "muted"), ui.span(e.from or "платформа", "strong") }
+			if e.to then
+				table.insert(head, ui.span(" → " .. e.to, "muted"))
+			end
+			local text = e.body
+			if e.record then
+				local r = e.record :: { key: string, text: string, verdict: string }
+				table.insert(head, ui.span("  · было «" .. r.key .. "» = " .. r.verdict, VERDICT_TONE[r.verdict] or "muted"))
+				text = r.text
+			elseif e.event then
+				table.insert(head, ui.span("  · " .. (e.event :: string), "muted"))
+			end
+			table.insert(items, ui.card(head, { ui.md(text or "") }))
+		else
+			local who = if e.from then (e.from :: string) .. " · " else ""
+			table.insert(quiet, ui.text(ui.span(stamp .. who .. (e.event or ""), "muted")))
+		end
+	end
+	flush()
+	return items
+end
+
 local function detail_view(d: Detail): Node
-	local children: { Node } = {}
 	if d.error then
-		table.insert(children, ui.text(ui.span(d.error, "error")))
+		return ui.text(ui.span(d.error, "warning"))
 	elseif not d.ledger then
-		table.insert(children, ui.text(ui.span("Читаю дело…", "muted")))
-	else
-		table.insert(children, ui.card(ui.span("Где дело стоит", "strong"), { text_block(d.ledger :: string) }))
-		table.insert(children, ui.card(ui.span("Сказанное", "strong"), { text_block(d.said or "") }))
+		return ui.text(ui.span("Читаю дело…", "muted"))
+	end
+	local v = d.view
+	-- A history the parser could not split is shown as the bridge printed it.
+	if not v or (#v.said == 0 and (d.said or "") ~= "") then
+		return ui.col({
+			ui.card(ui.span("Где дело стоит", "strong"), { text_block(d.ledger :: string) }),
+			ui.card(ui.span("Сказанное", "strong"), { text_block(d.said or "") }),
+		})
+	end
+	local cv = v :: CaseView
+	local children: { Node } = { case_head(d, cv) }
+	local order = if newest_first then "новое сверху" else "по порядку"
+	table.insert(children, ui.rule({ ui.span("Сказанное · " .. tostring(#cv.said) .. " · " .. order, "muted") }))
+	for _, node in said_view(cv) do
+		table.insert(children, node)
 	end
 	return ui.col(children)
 end
@@ -396,10 +505,11 @@ end
 -- The bottom bar stays in sight however far the view is scrolled.
 local function dock(): Node
 	if detail then
-		local d = detail :: Detail
+		-- The title heads the case itself; the bar keeps only what you press, so it stays one line.
 		return ui.row({
 			button("← назад", "back", "accent"),
-			ui.text({ ui.span(d.realm .. "  №" .. tostring(d.n) .. "  ", "muted"), ui.span(d.title, "strong") }),
+			button(if newest_first then "↑ новое сверху" else "↓ по порядку", "order", "muted"),
+			button("обновить", "reload", "muted"),
 		})
 	end
 	return ui.row({ button("обновить", "refresh", "muted") })
@@ -474,9 +584,12 @@ local function load_cases()
 	end)
 end
 
-local function open_case(realm: string, n: number)
-	local title = case_title(realm, n) or ""
-	local d: Detail = { realm = realm, n = n, title = title }
+-- `keep`: the case already shown, left in sight while it is read again.
+local function open_case(realm: string, n: number, keep: Detail?)
+	local d: Detail = {
+		realm = realm, n = n, title = if keep then keep.title else case_title(realm, n) or "",
+		ledger = keep and keep.ledger, said = keep and keep.said, view = keep and keep.view,
+	}
 	detail = d
 	run_helper({ "read", realm, "№" .. tostring(n) }, 60000, function(value, err, cx)
 		if detail ~= d then
@@ -485,6 +598,8 @@ local function open_case(realm: string, n: number)
 		if value then
 			d.ledger = value.ledger
 			d.said = value.said
+			d.view = value.view
+			d.error = nil
 		else
 			d.error = tostring(err)
 		end
@@ -575,6 +690,13 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 		end
 	elseif act == "abandoned" and value then
 		show_abandoned[value] = not show_abandoned[value]
+		redraw(cx)
+	elseif act == "order" then
+		newest_first = not newest_first
+		redraw(cx)
+	elseif act == "reload" and detail then
+		local d = detail :: Detail
+		open_case(d.realm, d.n, d)
 		redraw(cx)
 	elseif act == "back" then
 		detail = nil

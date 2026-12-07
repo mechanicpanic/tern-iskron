@@ -3,7 +3,8 @@
 //   node iskron.mjs agents             live bridge sessions (local daemon, no network)
 //   node iskron.mjs cases              open and abandoned cases of every graph (iskron_case at), and what waits
 //                                      for the human: the addressed items on each seat he holds (iskron_orient board)
-//   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept)
+//   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept),
+//                                      raw and parsed for reading (short names, one entry per thing said)
 // Prints one JSON object on stdout: {ok: true, ...} or {ok: false, error}.
 import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -251,6 +252,105 @@ async function cases() {
 	}
 }
 
+// "@aleph:spiral.uk.opus-5.5" or "@aleph"; an agent's handle is its owner, a colon and its name.
+const HANDLE = "@[A-Za-z0-9_-]+(?::[A-Za-z0-9_.-]*[A-Za-z0-9_-])?";
+// A seat as the bridge prints it after a handle: "#4 «🤖 Стюард репо uk»".
+const SEAT = " #\\d+ «([^»]*)»";
+
+// Agents of one case read by their own names: the owner, a "root-<hex>" tail and the plain-word segments
+// every agent of the case shares ("spiral.uk.") drop out. Two sessions of one name keep a bit of their root.
+function shortNames(text) {
+	const tails = new Map();
+	const names = new Map();
+	for (const h of new Set(text.match(new RegExp(HANDLE, "g")) ?? [])) {
+		const colon = h.indexOf(":");
+		if (colon < 0) names.set(h, h);
+		else tails.set(h, h.slice(colon + 1).replace(/\.root-[0-9a-f]+$/, ""));
+	}
+	const split = [...new Set(tails.values())].map((t) => t.split("."));
+	let common = 0;
+	while (
+		split.length > 1 &&
+		split.every((s) => s.length > common + 1 && /^[A-Za-z_]+$/.test(s[common]) && s[common] === split[0][common])
+	)
+		common++;
+	const uses = new Map();
+	for (const [h, t] of tails) {
+		const name = t.split(".").slice(common).join(".");
+		names.set(h, name);
+		uses.set(name, (uses.get(name) ?? 0) + 1);
+	}
+	for (const [h, name] of names) {
+		const root = h.match(/\.root-([0-9a-f]{4})/);
+		if (uses.get(name) > 1 && root) names.set(h, `${name}·${root[1]}`);
+	}
+	return names;
+}
+
+function parseCase(ledger, said) {
+	const names = shortNames(`${ledger}\n${said}`);
+	const name = (h) => names.get(h) ?? h;
+	// The role is shown once per person in the case head, so a seat mention reads as the short name alone.
+	const shorten = (text) => text.replace(new RegExp(`(${HANDLE})(?:${SEAT})?`, "g"), (_, h) => name(h));
+	const roles = {};
+	for (const m of `${ledger}\n${said}`.matchAll(new RegExp(`(${HANDLE})${SEAT}`, "g"))) roles[name(m[1])] = m[2];
+
+	const view = { title: null, status: null, lead: null, members: [], waiting: null, nodes: [], roles, notes: [], said: [] };
+	for (const line of ledger.split("\n")) {
+		let m;
+		if ((m = line.match(/^Дело №\d+ · (.*) — (\S+) · ведёт: (\S+)/))) {
+			view.title = m[1];
+			view.status = m[2];
+			view.lead = name(m[3]);
+		} else if ((m = line.match(/^\s*В деле: (.*?)(?: · ждут: (.*))?$/))) {
+			view.members = [...new Set([...m[1].matchAll(new RegExp(HANDLE, "g"))].map((h) => name(h[0])))];
+			if (m[2] && m[2].trim() !== "—") view.waiting = shorten(m[2].trim());
+		} else if (/^\s*Узлы: /.test(line)) {
+			view.nodes = [...new Set([...line.matchAll(/node=(#\d+ [^·]+?)\s*(?:·|$)/g)].map((n) => n[1]))];
+		} else if (line.trim() && !line.includes("iskron_case(") && !/^\s*ведёт · /.test(line)) {
+			// Lines telling an agent which call to make next are for agents, and the lead is in the head already;
+			// the rest stays, shortened.
+			view.notes.push(shorten(line.replace(/^ {2}/, "")));
+		}
+	}
+	// A group heading ("Другие строки:") left with nothing under it goes too.
+	view.notes = view.notes.filter((l, i, all) => !(l.endsWith(":") && !/^\s/.test(all[i + 1] ?? "")));
+
+	// "  [7] 2026-12-07T12:09:12Z · FROM #4 «role» → TO #4 «role» · event", then the said text on following
+	// lines: its first line indented by four, the rest as written.
+	const entry = new RegExp(`^(${HANDLE})(?:${SEAT})?(?: → (${HANDLE})(?:${SEAT})?)?(?: · (.*))?$`);
+	let cur = null;
+	for (const line of said.split("\n")) {
+		const m = line.match(/^ {2}\[(\d+)\] (\S+) · (.*)$/);
+		if (m) {
+			const p = m[3].match(entry);
+			const event = p ? (p[5] ?? null) : m[3];
+			// "[key] [what was done] = ok": one «было» of work, recorded under its key.
+			const rec = event?.match(/^\[([^\]]+)\] \[(.*)\] = (\S+)$/);
+			cur = {
+				i: Number(m[1]),
+				at: m[2],
+				from: p ? name(p[1]) : null,
+				to: p?.[3] ? name(p[3]) : null,
+				event: event && !rec ? shorten(event) : null,
+				record: rec ? { key: rec[1], text: shorten(rec[2]), verdict: rec[3] } : null,
+				lines: [],
+			};
+			view.said.push(cur);
+		} else if (/^ {2}Курсор /.test(line)) {
+			cur = null;
+		} else if (cur) {
+			cur.lines.push(line.replace(/^ {4}/, ""));
+		}
+	}
+	for (const e of view.said) {
+		const body = e.lines.join("\n").trim();
+		e.body = body ? shorten(body) : null;
+		delete e.lines;
+	}
+	return view;
+}
+
 async function read(realm, room) {
 	const c = mcp();
 	try {
@@ -260,7 +360,7 @@ async function read(realm, room) {
 			// keep_cursor: reading in the panel must not mark what was said as seen for the account's agents.
 			c.call("iskron_case", { action: "history", realm, room, keep_cursor: true }),
 		]);
-		done({ ok: true, ledger, said });
+		done({ ok: true, ledger, said, view: parseCase(ledger, said) });
 	} catch (e) {
 		done({ ok: false, error: e.message });
 	} finally {
