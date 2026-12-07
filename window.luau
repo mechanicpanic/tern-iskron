@@ -14,9 +14,11 @@ type Case = { n: number, title: string, state: string, at: string, rest: string?
 type Mine = {
 	n: number, kind: string?, what: string?, by: string?, entry: number?, asker_live: boolean?, role: string, key: string?,
 }
+-- A role the human holds and how many questions stand posed to it in the graph.
+type Calling = { karta: number, role: string, n: number }
 type Realm = {
 	addr: string, rid: string, title: string, changed: string,
-	open: { Case }?, abandoned: { Case }?, error: string?, mine: { Mine }?, mine_error: string?,
+	open: { Case }?, abandoned: { Case }?, error: string?, mine: { Mine }?, mine_error: string?, calling: { Calling }?,
 }
 -- One thing said or done in a case, as iskron.mjs parses `history`: names are short, seats dropped.
 type Said = {
@@ -30,6 +32,15 @@ type CaseView = {
 type Detail = {
 	realm: string, n: number, title: string, ledger: string?, said: string?, view: CaseView?, error: string?,
 }
+-- One line of a node or graph reading as iskron.mjs shapes it: indent level, a section head, plain text with
+-- #N and №N the panel links, or the node's body as markdown.
+type Line = { d: number?, h: boolean?, t: string?, md: string? }
+-- A node read through one lens (n set), or a graph's overview (n nil).
+type Page = {
+	realm: string, n: number?, lens: string, title: string?, kind: string?, lines: { Line }?, error: string?,
+}
+-- What the panel shows over its list: a case or a page. Back pops one.
+type Screen = { case: Detail?, page: Page? }
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
@@ -54,7 +65,7 @@ local realms: { Realm }? = nil
 local cases_error: string? = nil
 local cases_at: string? = nil
 local cases_busy = false
-local detail: Detail? = nil
+local stack: { Screen } = {}
 local show_abandoned: { [string]: boolean } = {}
 -- A case reads newest first: what it is at now matters most when you open it.
 local newest_first = true
@@ -102,6 +113,54 @@ local function foldable(id: string, head: { any }, children: { Node }, card: boo
 	head[1] = ui.link((if shut then "▸ " else "▾ ") .. title.t, FOLD .. id, title.s)
 	local body = if shut then {} else children
 	return if card then ui.card(head, body) else ui.section(head, body)
+end
+
+local NODE_URL = "iskron-panel://node/"
+local CASE_URL = "iskron-panel://case/"
+local GRAPH_URL = "iskron-panel://graph/"
+local LENS_URL = "iskron-panel://lens/"
+
+local function top(): Screen?
+	return stack[#stack]
+end
+
+-- Text with its node references (#N) and case numbers (№N) as links into the panel, read in `realm`.
+local function linked(text: string, realm: string, tone: string?): { any }
+	local spans: { any } = {}
+	local from, pos = 1, 1
+	while true do
+		local hs, he, hn = string.find(text, "#(%d+)", pos)
+		local cs, ce, cn = string.find(text, "№(%d+)", pos)
+		local s: number, e: number, n: string, url: string
+		if hs and (not cs or hs < cs) then
+			s, e, n, url = hs, he :: number, hn :: string, NODE_URL
+		elseif cs then
+			s, e, n, url = cs, ce :: number, cn :: string, CASE_URL
+		else
+			break
+		end
+		-- "#" glued to a word ("C#1") is no node.
+		if url == CASE_URL or s == 1 or not string.match(string.sub(text, s - 1, s - 1), "[%w&/]") then
+			if s > from then
+				table.insert(spans, ui.span(string.sub(text, from, s - 1), tone))
+			end
+			table.insert(spans, ui.link(string.sub(text, s, e), url .. realm .. "/" .. n, tone))
+			from = e + 1
+		end
+		pos = e + 1
+	end
+	if from <= #text then
+		table.insert(spans, ui.span(string.sub(text, from), tone))
+	end
+	return spans
+end
+
+-- Markdown with its #N as links to the nodes.
+local function md_links(text: string, realm: string): string
+	local out = string.gsub(" " .. text, "([^%w&/#%[])#(%d+)", function(pre: string, n: string): string
+		return pre .. "[#" .. n .. "](" .. NODE_URL .. realm .. "/" .. n .. ")"
+	end)
+	return string.sub(out, 2)
 end
 
 local function short_path(p: string): string
@@ -284,7 +343,8 @@ local function waiting_count(): number
 	return total
 end
 
--- What waits for the human: items addressed to the seats he holds himself, across every graph.
+-- What waits for the human, across every graph: questions put to his own seats, then invitations and anything
+-- else addressed to them, then how many questions stand posed in the graph to each role he holds.
 local function mine_view(): Node
 	local head: { any } = { ui.span("Ждёт тебя", "strong") }
 	local rows: { Node } = {}
@@ -292,6 +352,11 @@ local function mine_view(): Node
 		table.insert(rows, ui.text(ui.span(if cases_error then "Не прочитано." else "Читаю графы…", "muted")))
 		return foldable("mine", head, rows)
 	end
+	local asks: { Node } = {}
+	local invites: { Node } = {}
+	local other: { Node } = {}
+	local roles: { Node } = {}
+	local gone = false
 	local unread: { string } = {}
 	for _, r in realms :: { Realm } do
 		if r.mine_error then
@@ -309,16 +374,54 @@ local function mine_view(): Node
 			if m.asker_live == false then
 				table.insert(second, ui.span("  звавший ушёл", "warning"))
 			end
-			table.insert(rows, clickable(
+			local row = clickable(
 				ui.col({ ui.text(first), ui.text(second) }),
 				"m:" .. r.addr .. ":" .. tostring(m.n) .. ":" .. (m.key or tostring(m.entry)),
 				"case=" .. r.addr .. " " .. tostring(m.n)
+			)
+			local key = m.key or ""
+			if m.what == "вопрос" or string.sub(key, 1, 4) == "ask:" then
+				table.insert(asks, row)
+			elseif m.what == "приглашение" or string.sub(key, 1, 7) == "invite:" then
+				table.insert(invites, row)
+				gone = gone or m.asker_live == false
+			else
+				table.insert(other, row)
+			end
+		end
+		for _, q in r.calling or {} do
+			table.insert(roles, clickable(
+				ui.text({
+					ui.span(q.role),
+					ui.span("  " .. r.addr, "muted"),
+					ui.span("  вопросов: " .. tostring(q.n), "warning num"),
+				}),
+				"q:" .. r.addr .. ":" .. tostring(q.karta),
+				"node=" .. r.addr .. " " .. tostring(q.karta) .. " around"
 			))
 		end
 	end
-	local total = #rows
+	local function group(title: string, list: { Node }, note: string?)
+		if #list == 0 then
+			return
+		end
+		table.insert(rows, ui.text(ui.span(title .. " · " .. tostring(#list), "muted strong")))
+		if note then
+			table.insert(rows, ui.text(ui.span(note, "muted")))
+		end
+		for _, row in list do
+			table.insert(rows, row)
+		end
+	end
+	group("Вопросы тебе", asks)
+	group("Приглашения в дела", invites, if gone
+		then "Приглашение стоит, пока ты не войдёшь; снять его может только звавший."
+		else nil)
+	group("Прочее", other)
+	group("Вопросы на твои роли в графе", roles)
+	local total = #asks + #invites + #other
 	table.insert(head, ui.span("  " .. tostring(total), if total > 0 then "warning num" else "muted num"))
-	if total == 0 then
+	if total == 0 and #roles == 0 then
 		table.insert(rows, ui.text(ui.span("Ничего не ждёт.", "muted")))
 	end
 	if #unread > 0 then
@@ -388,11 +491,20 @@ local function cases_view(): Node
 				ui.span(r.addr, "strong"),
 				ui.span("  " .. r.title, "muted"),
 				ui.span("  открыто " .. tostring(#open), if #open > 0 then "accent" else "muted"),
+				ui.span("  "),
+				ui.link("обзор", GRAPH_URL .. r.addr, "muted"),
 			}, lines, true))
 		end
 	end
 	if #quiet > 0 then
-		table.insert(children, ui.text(ui.span("Без открытых дел: " .. table.concat(quiet, ", "), "muted")))
+		local spans: { any } = { ui.span("Без открытых дел: ", "muted") }
+		for k, addr in quiet do
+			if k > 1 then
+				table.insert(spans, ui.span(", ", "muted"))
+			end
+			table.insert(spans, ui.link(addr, GRAPH_URL .. addr, "muted"))
+		end
+		table.insert(children, ui.text(spans))
 	end
 	if #unread > 0 then
 		table.insert(children, ui.text(ui.span("Не прочитаны (нет доступа или ошибка): " .. table.concat(unread, ", "), "muted")))
@@ -440,7 +552,7 @@ local function case_head(d: Detail, v: CaseView): Node
 		table.insert(items, { "ждут", ui.span(v.waiting, "warning") })
 	end
 	if #v.nodes > 0 then
-		table.insert(items, { "узлы", table.concat(v.nodes, ", ") })
+		table.insert(items, { "узлы", linked(table.concat(v.nodes, ", "), d.realm) })
 	end
 	local children: { Node } = { ui.kv(items) }
 	local notes: { Node } = {}
@@ -457,7 +569,7 @@ end
 
 -- What was said, as a conversation: each message a card with its text as markdown; entries, invitations and
 -- other bare events between messages stay one quiet line each.
-local function said_view(v: CaseView): { Node }
+local function said_view(d: Detail, v: CaseView): { Node }
 	local items: { Node } = {}
 	local quiet: { Node } = {}
 	local function flush()
@@ -484,7 +596,7 @@ local function said_view(v: CaseView): { Node }
 			elseif e.event then
 				table.insert(head, ui.span("  · " .. (e.event :: string), "muted"))
 			end
-			table.insert(items, ui.card(head, { ui.md(text or "") }))
+			table.insert(items, ui.card(head, { ui.md(md_links(text or "", d.realm)) }))
 		else
 			local who = if e.from then (e.from :: string) .. " · " else ""
 			table.insert(quiet, ui.text(ui.span(stamp .. who .. (e.event or ""), "muted")))
@@ -512,30 +624,103 @@ local function detail_view(d: Detail): Node
 	local children: { Node } = { case_head(d, cv) }
 	local order = if newest_first then "новое сверху" else "по порядку"
 	table.insert(children, ui.rule({ ui.span("Сказанное · " .. tostring(#cv.said) .. " · " .. order, "muted") }))
-	for _, node in said_view(cv) do
+	for _, node in said_view(d, cv) do
 		table.insert(children, node)
 	end
 	return ui.col(children)
 end
 
+local LENSES: { { string } } = {
+	{ "card", "карточка" }, { "around", "окрестность" }, { "back", "← истоки" }, { "forward", "эстафета →" },
+	{ "questions", "вопросы" }, { "bianhua", "превращения" }, { "net", "сеть" },
+}
+local INDENT = "\u{A0}\u{A0}\u{A0}"
+
+-- A node through one lens, or a graph's overview: a head card (lenses as links, so the row wraps), then the
+-- reading line by line with its #N and №N as links; the node's own text as markdown.
+local function page_view(p: Page): Node
+	local head: { any } = {}
+	if p.n then
+		table.insert(head, ui.span("#" .. tostring(p.n) .. "  ", "accent"))
+	end
+	table.insert(head, ui.span(p.title or (if p.n then "узел" else "граф"), "strong"))
+	if p.kind then
+		table.insert(head, ui.span("  " .. (p.kind :: string), "muted"))
+	end
+	table.insert(head, ui.span("  " .. p.realm, "muted"))
+	local children: { Node } = {}
+	if p.n then
+		local tabs: { any } = {}
+		for k, l in LENSES do
+			if k > 1 then
+				table.insert(tabs, ui.span("  ·  ", "muted"))
+			end
+			table.insert(tabs, if l[1] == p.lens then ui.span(l[2], "strong accent") else ui.link(l[2], LENS_URL .. l[1], "muted"))
+		end
+		table.insert(children, ui.text(tabs))
+	end
+	local out: { Node } = { ui.card(head, children) }
+	if p.error then
+		table.insert(out, ui.text(ui.span(p.error :: string, "warning")))
+	elseif not p.lines then
+		table.insert(out, ui.text(ui.span("Читаю…", "muted")))
+	else
+		local run: { Node } = {}
+		local function flush()
+			if #run > 0 then
+				table.insert(out, ui.lines(run))
+				run = {}
+			end
+		end
+		for _, l in p.lines :: { Line } do
+			if l.md then
+				flush()
+				table.insert(out, ui.md(l.md :: string))
+			elseif (l.t or "") == "" then
+				table.insert(run, ui.text(""))
+			else
+				local spans = linked(l.t :: string, p.realm, if l.h then "strong" else nil)
+				if (l.d or 0) > 0 then
+					table.insert(spans, 1, ui.span(string.rep(INDENT, l.d :: number)))
+				end
+				table.insert(run, ui.text(spans))
+			end
+		end
+		flush()
+	end
+	return ui.col(out)
+end
+
 local function view(cx: WindowCx): Node
-	if detail then
-		return detail_view(detail :: Detail)
+	local here = top()
+	if here and here.case then
+		return detail_view(here.case :: Detail)
+	elseif here and here.page then
+		return page_view(here.page :: Page)
 	end
 	return ui.col({ mine_view(), agents_view(cx), cases_view() })
 end
 
--- The bottom bar stays in sight however far the view is scrolled.
+-- The bottom bar stays in sight however far the view is scrolled; it keeps only what you press, so it stays one line.
 local function dock(): Node
-	if detail then
-		-- The title heads the case itself; the bar keeps only what you press, so it stays one line.
+	local here = top()
+	if not here then
 		return ui.row({
-			button("← назад", "back", "accent"),
-			button(if newest_first then "↑ новое сверху" else "↓ по порядку", "order", "muted"),
-			button("обновить", "reload", "muted"),
+			button("обновить", "refresh", "muted"),
+			button("граф…", "graphs", "muted"),
+			button("найти…", "search", "muted"),
 		})
 	end
-	return ui.row({ button("обновить", "refresh", "muted") })
+	local bar: { Node } = { button("← назад", "back", "accent") }
+	if #stack > 1 then
+		table.insert(bar, button("⌂", "home", "muted"))
+	end
+	if here.case then
+		table.insert(bar, button(if newest_first then "↑ новое сверху" else "↓ по порядку", "order", "muted"))
+	end
+	table.insert(bar, button("найти…", "search", "muted"))
+	table.insert(bar, button("обновить", "reload", "muted"))
+	return ui.row(bar)
 end
 
 local function redraw(cx: WindowCx)
@@ -607,17 +792,19 @@ local function load_cases()
 	end)
 end
 
--- `keep`: the case already shown, left in sight while it is read again.
+-- `keep`: the case already shown, left in sight while it is read again in its place.
 local function open_case(realm: string, n: number, keep: Detail?)
 	local d: Detail = {
 		realm = realm, n = n, title = if keep then keep.title else case_title(realm, n) or "",
 		ledger = keep and keep.ledger, said = keep and keep.said, view = keep and keep.view,
 	}
-	detail = d
+	local screen: Screen = { case = d }
+	if keep then
+		stack[#stack] = screen
+	else
+		table.insert(stack, screen)
+	end
 	run_helper({ "read", realm, "№" .. tostring(n) }, 60000, function(value, err, cx)
-		if detail ~= d then
-			return
-		end
 		if value then
 			d.ledger = value.ledger
 			d.said = value.said
@@ -626,8 +813,113 @@ local function open_case(realm: string, n: number, keep: Detail?)
 		else
 			d.error = tostring(err)
 		end
-		if cx then
+		if cx and top() == screen then
 			redraw(cx)
+		end
+	end)
+end
+
+-- A node through `lens` (n nil: the graph's overview). `keep`: the page shown, replaced in place; its title stays,
+-- and its lines too while the same lens is read again.
+local function open_page(realm: string, n: number?, lens: string, keep: Page?)
+	local p: Page = {
+		realm = realm, n = n, lens = lens, title = keep and keep.title, kind = keep and keep.kind,
+		lines = if keep and keep.lens == lens then keep.lines else nil,
+	}
+	local screen: Screen = { page = p }
+	if keep then
+		stack[#stack] = screen
+	else
+		table.insert(stack, screen)
+	end
+	local args = if n then { "node", realm, tostring(n), lens } else { "graph", realm }
+	run_helper(args, 60000, function(value, err, cx)
+		if value then
+			p.lines = value.lines or {}
+			p.title = value.title or p.title
+			p.kind = value.kind or p.kind
+			p.error = nil
+		else
+			p.error = tostring(err)
+		end
+		if cx and top() == screen then
+			redraw(cx)
+		end
+	end)
+end
+
+local function realm_items(): { PickItem }
+	local items: { PickItem } = {}
+	for _, r in realms or {} do
+		table.insert(items, { label = r.addr, detail = r.title, realm = r.addr })
+	end
+	return items
+end
+
+-- A graph's overview, the graph picked from all you can read.
+local function pick_graph(cx: WindowCx)
+	local items = realm_items()
+	if #items == 0 then
+		cx:toast("info", "Графы ещё не прочитаны")
+		return
+	end
+	cx:pick({ items = items, placeholder = "Обзор графа", action = "открыть" }):next(function(item, _err, pcx)
+		if item and pcx then
+			open_page(item.realm :: string, nil, "overview")
+			redraw(pcx)
+		end
+	end)
+end
+
+-- Full-text search for a node, in the graph on screen or one picked; the found nodes come as a picker.
+local function search(cx: WindowCx)
+	local function ask(realm: string, acx: WindowCx)
+		acx:prompt({ placeholder = "Найти узел в " .. realm, action = "найти" }):next(function(q, _err, qcx)
+			if not q or q == "" or not qcx then
+				return
+			end
+			run_helper({ "search", realm, q :: string }, 60000, function(value, err, scx)
+				if not scx then
+					return
+				end
+				if not value then
+					scx:toast("error", "Поиск не прошёл", tostring(err))
+					return
+				end
+				local items: { PickItem } = {}
+				for _, it in value.items or {} do
+					table.insert(items, { label = it.name, detail = "#" .. tostring(it.n) .. " · " .. it.kind, n = it.n })
+				end
+				if #items == 0 then
+					scx:toast("info", "Ничего не нашлось", q)
+					return
+				end
+				local found = if value.total > #items
+					then tostring(#items) .. " из " .. tostring(value.total)
+					else tostring(#items)
+				scx:pick({ items = items, placeholder = "«" .. q .. "»: " .. found, action = "открыть" }):next(function(item, _e, icx)
+					if item and icx then
+						open_page(realm, item.n :: number, "card")
+						redraw(icx)
+					end
+				end)
+			end)
+		end)
+	end
+	local here = top()
+	local realm = here and ((here.page and (here.page :: Page).realm) or (here.case and (here.case :: Detail).realm))
+	if realm then
+		ask(realm, cx)
+		return
+	end
+	local items = realm_items()
+	if #items == 0 then
+		cx:toast("info", "Графы ещё не прочитаны")
+		return
+	end
+	cx:pick({ items = items, placeholder = "В каком графе искать", action = "выбрать" }):next(function(item, _err, pcx)
+		if item and pcx then
+			ask(item.realm :: string, pcx)
 		end
 	end)
 end
@@ -686,15 +978,45 @@ tern.command({
 -- ⌘⇧I is Tern's inbox; three modifiers keep clear of the app's own chords, as the SDK examples do.
 tern.bind(if tern.runtime.os == "macos" then "cmd+alt+shift+i" else "ctrl+alt+shift+i", "plugin.iskron.open")
 
+-- Links the panel draws: fold heads, nodes (#N), cases (№N), graph overviews and a node's lenses.
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
-	local id = string.match(link.url, "^iskron%-panel://fold/(.+)$")
-	if not id then
-		return nil
+	local url = link.url
+	local id = string.match(url, "^iskron%-panel://fold/(.+)$")
+	if id then
+		folded[id] = if folded[id] then nil else true
+		pcall(tern.kv.set, "folded", folded)
+		redraw(cx)
+		return { handled = true }
 	end
-	folded[id] = if folded[id] then nil else true
-	pcall(tern.kv.set, "folded", folded)
-	redraw(cx)
-	return { handled = true }
+	local realm, n = string.match(url, "^iskron%-panel://node/(.+)/(%d+)$")
+	if realm and n then
+		open_page(realm, tonumber(n), "card")
+		redraw(cx)
+		return { handled = true }
+	end
+	realm, n = string.match(url, "^iskron%-panel://case/(.+)/(%d+)$")
+	if realm and n then
+		open_case(realm, tonumber(n) :: number)
+		redraw(cx)
+		return { handled = true }
+	end
+	realm = string.match(url, "^iskron%-panel://graph/(.+)$")
+	if realm then
+		open_page(realm, nil, "overview")
+		redraw(cx)
+		return { handled = true }
+	end
+	local lens = string.match(url, "^iskron%-panel://lens/(%a+)$")
+	if lens then
+		local here = top()
+		if here and here.page then
+			local p = here.page :: Page
+			open_page(p.realm, p.n, lens, p)
+			redraw(cx)
+		end
+		return { handled = true }
+	end
+	return nil
 end)
 
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
@@ -722,19 +1044,38 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 			open_case(realm, tonumber(n) :: number)
 			redraw(cx)
 		end
+	elseif act == "node" and value then
+		local realm, n, lens = string.match(value, "^(%S+) (%d+) (%a+)$")
+		if realm and n and lens then
+			open_page(realm, tonumber(n), lens)
+			redraw(cx)
+		end
 	elseif act == "abandoned" and value then
 		show_abandoned[value] = not show_abandoned[value]
 		redraw(cx)
 	elseif act == "order" then
 		newest_first = not newest_first
 		redraw(cx)
-	elseif act == "reload" and detail then
-		local d = detail :: Detail
-		open_case(d.realm, d.n, d)
+	elseif act == "reload" then
+		local here = top()
+		if here and here.case then
+			local d = here.case :: Detail
+			open_case(d.realm, d.n, d)
+		elseif here and here.page then
+			local p = here.page :: Page
+			open_page(p.realm, p.n, p.lens, p)
+		end
 		redraw(cx)
 	elseif act == "back" then
-		detail = nil
+		table.remove(stack)
 		redraw(cx)
+	elseif act == "home" then
+		table.clear(stack)
+		redraw(cx)
+	elseif act == "graphs" then
+		pick_graph(cx)
+	elseif act == "search" then
+		search(cx)
 	elseif act == "refresh" and polling then
 		load_agents()
 		load_cases()

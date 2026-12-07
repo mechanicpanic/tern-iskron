@@ -5,6 +5,9 @@
 //                                      for the human: the addressed items on each seat he holds (iskron_orient board)
 //   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept),
 //                                      raw and parsed for reading (short names, one entry per thing said)
+//   node iskron.mjs node REALM N LENS  one node read one way: card (iskron_look) or a lens of iskron_orient
+//   node iskron.mjs graph REALM        the graph's overview (iskron_orient without focus)
+//   node iskron.mjs search REALM TEXT  nodes found by full text (iskron_search), one per row
 // Prints one JSON object on stdout: {ok: true, ...} or {ok: false, error}.
 import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -16,9 +19,10 @@ const CLIENT = "tern-iskron";
 const CALL_MS = 30_000;
 const PARALLEL = 4;
 
+// Exit only once stdout has drained: on macOS a pipe write is async, and
+// exiting early cuts the JSON at the pipe buffer (64 KiB) with status 0.
 function done(value) {
-	process.stdout.write(JSON.stringify(value));
-	process.exit(0);
+	process.stdout.write(JSON.stringify(value), () => process.exit(0));
 }
 
 function agents() {
@@ -55,9 +59,11 @@ function agents() {
 
 // A minimal MCP stdio client of the bridge, limited to the tools the panel reads.
 function mcp() {
-	const child = spawn(process.execPath, [BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case,iskron_orient,iskron_me"], {
-		stdio: ["pipe", "pipe", "ignore"],
-	});
+	const child = spawn(
+		process.execPath,
+		[BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case,iskron_orient,iskron_me,iskron_look,iskron_search"],
+		{ stdio: ["pipe", "pipe", "ignore"] },
+	);
 	const waiting = new Map();
 	let next = 0;
 	let buf = "";
@@ -195,9 +201,15 @@ function addressed(board, seat) {
 	return items;
 }
 
+// The questions a role is asked in the graph: vimarshas posed to it, «ОЧЕРЕДЬ (зовут: N, …» of its overview.
+const QUEUE = /^ОЧЕРЕДЬ \(зовут: (\d+)/m;
+
+// What is addressed to the human's own seats (invitations, questions, proposals) and how many questions stand
+// posed to each role he holds.
 async function mine(c, realm, handle) {
 	const seats = humanSeats(await c.call("iskron_orient", { realm, lens: "board", scope: "graph" }), handle);
 	const items = [];
+	const calling = [];
 	const seen = new Set();
 	for (const seat of seats) {
 		const board = await c.call("iskron_orient", { realm, lens: "board", standing: seat.id });
@@ -207,8 +219,11 @@ async function mine(c, realm, handle) {
 			seen.add(id);
 			items.push(item);
 		}
+		if (calling.some((q) => q.karta === Number(seat.karta))) continue;
+		const n = Number(QUEUE.exec(await c.call("iskron_orient", { realm, focus: `#${seat.karta}` }))?.[1] ?? 0);
+		if (n > 0) calling.push({ karta: Number(seat.karta), role: seat.role, n });
 	}
-	return items;
+	return { items, calling };
 }
 
 async function cases() {
@@ -237,7 +252,9 @@ async function cases() {
 				}
 				if (!handle) continue;
 				try {
-					r.mine = await mine(c, r.addr, handle);
+					const got = await mine(c, r.addr, handle);
+					r.mine = got.items;
+					r.calling = got.calling;
 				} catch (e) {
 					r.mine_error = e.message;
 				}
@@ -368,8 +385,121 @@ async function read(realm, room) {
 	}
 }
 
+async function withBridge(work) {
+	const c = mcp();
+	try {
+		await c.open();
+		done({ ok: true, ...(await work(c)) });
+	} catch (e) {
+		done({ ok: false, error: e.message });
+	} finally {
+		c.close();
+	}
+}
+
+// A reading shaped for a person. A call the reading suggests to an agent is cut where it points ("…: iskron_…",
+// "→ iskron_…") and the line dropped where the call is the sentence ("…есть iskron_stand…"); the node's body,
+// fenced in ⟦…⟧, comes out as markdown with #N linked. #N and №N in the other lines the panel links itself.
+const CALL = /iskron_\w+/;
+const FOR_AGENTS = /^\s*(?:→ дальше|↳ Строки выше|ДВЕРИ|✦ |Стояния под разными именами|Войти: |Охват: )/;
+const HEAD = /^[A-ZА-ЯЁ]{3,}[ A-ZА-ЯЁ]*(?=[\s:(—]|$)/;
+const count = (s, ch) => s.split(ch).length - 1;
+
+function linkNodes(text, realm) {
+	return text.replace(/(^|[^\w#&/[])#(\d+)\b/g, (_, pre, n) => `${pre}[#${n}](iskron-panel://node/${realm}/${n})`);
+}
+
+function shape(text, realm) {
+	const lines = [];
+	const src = text.split("\n");
+	for (let i = 0; i < src.length; i++) {
+		let line = src[i];
+		const fence = /^(⟦+)$/.exec(line);
+		if (fence) {
+			const close = "⟧".repeat(fence[1].length);
+			const body = [];
+			while (++i < src.length && src[i] !== close) body.push(src[i]);
+			lines.push({ md: linkNodes(body.join("\n"), realm) });
+			continue;
+		}
+		if (FOR_AGENTS.test(line)) continue;
+		const at = line.search(CALL);
+		if (at >= 0) {
+			let kept = line.slice(0, at);
+			if (!kept.trim() || !/[:→—(]\s*$/.test(kept)) continue;
+			kept = kept.replace(/[\s:→—(]+$/, "");
+			while (count(kept, "(") > count(kept, ")")) kept = kept.slice(0, kept.lastIndexOf("(")).replace(/[\s:→—,]+$/, "");
+			// "→ все роли и подроли" only pointed at the call.
+			if (/^\s*→/.test(kept)) continue;
+			line = kept;
+		}
+		if (!/[\p{L}\p{N}]/u.test(line)) {
+			if (lines.length && lines.at(-1).t !== "") lines.push({ t: "" });
+			continue;
+		}
+		const indent = /^ */.exec(line)[0].length;
+		const t = line.slice(indent);
+		lines.push(HEAD.test(t) ? { d: indent >> 1, h: true, t } : { d: indent >> 1, t });
+	}
+	while (lines.length && lines.at(-1).t === "") lines.pop();
+	return lines;
+}
+
+// One node read one way. The card is iskron_look; the others are lenses of iskron_orient focused on it.
+const LENSES = {
+	card: (n) => ["iskron_look", { node_id: `#${n}`, breadcrumb: true }],
+	around: (n) => ["iskron_orient", { focus: `#${n}` }],
+	back: (n) => ["iskron_orient", { focus: `#${n}`, lens: "trace", direction: "backward" }],
+	forward: (n) => ["iskron_orient", { focus: `#${n}`, lens: "trace", direction: "forward" }],
+	questions: (n) => ["iskron_orient", { focus: `#${n}`, lens: "vimarshas" }],
+	bianhua: (n) => ["iskron_orient", { focus: `#${n}`, lens: "bianhua" }],
+	net: (n) => ["iskron_orient", { focus: `#${n}`, lens: "topology", depth: 1, arrow_types: "all" }],
+};
+
+async function node(realm, n, lens) {
+	if (!/^\d+$/.test(n) || !LENSES[lens]) return done({ ok: false, error: `usage: node REALM N ${Object.keys(LENSES).join("|")}` });
+	await withBridge(async (c) => {
+		const [tool, args] = LENSES[lens](n);
+		const lines = shape(await c.call(tool, { realm, ...args }), realm);
+		// The card's first line names the node: "🤖 Стюард репо uk (#4, karta 能, v9)".
+		const head = lens === "card" ? /^(.*?) \(#\d+, ([^\s,)]+)/.exec(lines[0]?.t ?? "") : null;
+		if (head) lines.shift();
+		while (lines[0]?.t === "") lines.shift();
+		return { title: head?.[1] ?? null, kind: head?.[2] ?? null, lines };
+	});
+}
+
+async function graph(realm) {
+	await withBridge(async (c) => {
+		const lines = shape(await c.call("iskron_orient", { realm, include_schema: false }), realm);
+		const head = /^ГРАФ: (.*?) \[/.exec(lines[0]?.t ?? "");
+		if (head) lines.shift();
+		while (lines[0]?.t === "") lines.shift();
+		return { title: head?.[1] ?? null, kind: "граф", lines };
+	});
+}
+
+// "  🗞 Поле _feed записи агента: вливать ли в движок (#84, vimarsha/samshaya · сомнение, Pt/Ag/Ch, v1) · стрелки 5→ 0←"
+const FOUND = /^ {2}(.+?) \(#(\d+), ([^,)]+)/;
+
+async function search(realm, q) {
+	await withBridge(async (c) => {
+		const text = await c.call("iskron_search", { realm, q, limit: 50 });
+		const items = [];
+		for (const line of text.split("\n")) {
+			const m = FOUND.exec(line);
+			if (m) items.push({ n: Number(m[2]), name: m[1], kind: m[3] });
+		}
+		const total = /^Найдено \d+ из (\d+)/m.exec(text);
+		return { items, total: total ? Number(total[1]) : items.length };
+	});
+}
+
 const [mode, ...args] = process.argv.slice(2);
 if (mode === "agents") agents();
 else if (mode === "cases") await cases();
 else if (mode === "read" && args.length === 2) await read(args[0], args[1]);
-else done({ ok: false, error: "usage: iskron.mjs agents | cases | read REALM ROOM" });
+else if (mode === "node" && args.length === 3) await node(args[0], args[1], args[2]);
+else if (mode === "graph" && args.length === 1) await graph(args[0]);
+else if (mode === "search" && args.length === 2) await search(args[0], args[1]);
+else done({ ok: false, error: "usage: iskron.mjs agents | cases | read REALM ROOM | node REALM N LENS | graph REALM | search REALM TEXT" });
