@@ -2,7 +2,7 @@
 
 Iskron in Tern: one panel with the agents of every harness on this machine and the open cases of every graph. It only reads; nothing here writes to the graph.
 
-Open it from the palette (`⌘⇧P`): **Iskron: панель агентов и дел**, with `⌘⇧I`, or by clicking **Искрон** in the status bar.
+Open it from the palette (`⌘⇧P`): **Iskron: панель агентов и дел**, with `⌥⇧⌘I`, or by clicking **Искрон** in the status bar.
 
 - **Ждёт тебя** — what is addressed to you: the items on the seats you hold yourself (holder is exactly your handle, not an agent's `@you:name`; your companion's seat is left out), from the seat's board (`iskron_orient lens=board standing=…`) in every graph. Each row: case, graph, what it is (invitation, question…), who asked, on which of your roles, and `звавший ушёл` when the asker is gone. A click opens the case. The status bar shows the count (`Искрон · ждёт тебя N`).
 - **Агенты** — every live session of the machine's `iskron-bridge` (Claude Code, omp, Antigravity, Hermes, Codex, OpenCode…), with its directory, its places (`●` listening, `○` not), how many items wait for it, and its last graph call. Sessions without a place in the same directory fold into one row (`×4`). `↗` (or a click on the row) focuses the Tern pane running that harness. The bridge does not report panes, so the plugin matches an agent block or terminal by directory and command; two such panes in one directory are told apart only by order, and harnesses whose bridge reports a non-project directory (Antigravity) get no `↗`.
@@ -16,6 +16,6 @@ Agents refresh every 5 s from the local bridge daemon (no network) while the pan
 
 ## Install
 
-    tern plugin link ~/Projects/vibes/tern-iskron
+    git clone https://github.com/mechanicpanic/tern-iskron && tern plugin link tern-iskron
 
 Requires Node 22+ and a signed-in `iskron-bridge` (`node ~/.iskron-bridge/iskron-bridge.mjs doctor`). For type checking, `tern plugin types .` writes `tern.d.luau` for luau-lsp.
