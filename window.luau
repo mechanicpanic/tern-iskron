@@ -81,6 +81,29 @@ local function button(label: string, act: string, tone: string): Node
 	return clickable(ui.badge(label, tone), "b:" .. act, act)
 end
 
+-- Folded sections and graph cards, kept in kv so they stay folded across reloads and windows.
+-- In a canvas Tern's own `collapsible` head does nothing, and a clickable section swallows the
+-- clicks of the rows inside it, so the head's title is a link the plugin's link route claims.
+local FOLD = "iskron-panel://fold/"
+local folded: { [string]: boolean } = {}
+do
+	local ok, saved = pcall(tern.kv.get, "folded")
+	if ok and type(saved) == "table" then
+		for k, v in saved do
+			folded[k] = v == true
+		end
+	end
+end
+
+-- A section (or card) whose first head span, the title, folds and unfolds it; counts stay in sight.
+local function foldable(id: string, head: { any }, children: { Node }, card: boolean?): Node
+	local shut = folded[id] == true
+	local title = head[1] :: Span
+	head[1] = ui.link((if shut then "▸ " else "▾ ") .. title.t, FOLD .. id, title.s)
+	local body = if shut then {} else children
+	return if card then ui.card(head, body) else ui.section(head, body)
+end
+
 local function short_path(p: string): string
 	if HOME ~= "" and string.sub(p, 1, #HOME) == HOME then
 		return "~" .. string.sub(p, #HOME + 1)
@@ -235,7 +258,7 @@ local function agents_view(cx: WindowCx): Node
 	if #rows == 0 then
 		table.insert(rows, ui.text(ui.span("На мосту нет сессий.", "muted")))
 	end
-	return ui.section({ ui.span("Агенты ", "strong"), ui.span(tostring(#sessions), "muted num") }, rows)
+	return foldable("agents", { ui.span("Агенты ", "strong"), ui.span(tostring(#sessions), "muted num") }, rows)
 end
 
 local function case_title(realm: string, n: number): string?
@@ -267,7 +290,7 @@ local function mine_view(): Node
 	local rows: { Node } = {}
 	if not realms then
 		table.insert(rows, ui.text(ui.span(if cases_error then "Не прочитано." else "Читаю графы…", "muted")))
-		return ui.section(head, rows)
+		return foldable("mine", head, rows)
 	end
 	local unread: { string } = {}
 	for _, r in realms :: { Realm } do
@@ -301,7 +324,7 @@ local function mine_view(): Node
 	if #unread > 0 then
 		table.insert(rows, ui.text(ui.span("Не проверены: " .. table.concat(unread, ", "), "muted")))
 	end
-	return ui.section(head, rows)
+	return foldable("mine", head, rows)
 end
 
 local function case_line(r: Realm, c: Case, abandoned: boolean): Node
@@ -331,7 +354,7 @@ local function cases_view(): Node
 		if not cases_error then
 			table.insert(children, ui.text(ui.span("Читаю графы…", "muted")))
 		end
-		return ui.section(head, children)
+		return foldable("cases", head, children)
 	end
 	local quiet: { string } = {}
 	local unread: { string } = {}
@@ -361,11 +384,11 @@ local function cases_view(): Node
 					end
 				end
 			end
-			table.insert(children, ui.card({
+			table.insert(children, foldable("realm:" .. r.addr, {
 				ui.span(r.addr, "strong"),
 				ui.span("  " .. r.title, "muted"),
 				ui.span("  открыто " .. tostring(#open), if #open > 0 then "accent" else "muted"),
-			}, lines))
+			}, lines, true))
 		end
 	end
 	if #quiet > 0 then
@@ -374,7 +397,7 @@ local function cases_view(): Node
 	if #unread > 0 then
 		table.insert(children, ui.text(ui.span("Не прочитаны (нет доступа или ошибка): " .. table.concat(unread, ", "), "muted")))
 	end
-	return ui.section(head, children)
+	return foldable("cases", head, children)
 end
 
 -- Multi-line tool text, one text node per line so line breaks survive.
@@ -662,6 +685,17 @@ tern.command({
 })
 -- ⌘⇧I is Tern's inbox; three modifiers keep clear of the app's own chords, as the SDK examples do.
 tern.bind(if tern.runtime.os == "macos" then "cmd+alt+shift+i" else "ctrl+alt+shift+i", "plugin.iskron.open")
+
+tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
+	local id = string.match(link.url, "^iskron%-panel://fold/(.+)$")
+	if not id then
+		return nil
+	end
+	folded[id] = if folded[id] then nil else true
+	pcall(tern.kv.set, "folded", folded)
+	redraw(cx)
+	return { handled = true }
+end)
 
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 	if ev.owner ~= tern.plugin.id then
