@@ -10,15 +10,21 @@ type Place = {
 }
 type Session = { id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place } }
 type Case = { n: number, title: string, state: string, at: string, rest: string? }
+-- An item addressed to a seat the human holds himself: an invitation into a case, a question, a proposal to close.
+type Mine = {
+	n: number, kind: string?, what: string?, by: string?, entry: number?, asker_live: boolean?, role: string, key: string?,
+}
 type Realm = {
 	addr: string, rid: string, title: string, changed: string,
-	open: { Case }?, abandoned: { Case }?, error: string?,
+	open: { Case }?, abandoned: { Case }?, error: string?, mine: { Mine }?, mine_error: string?,
 }
 type Detail = { realm: string, n: number, title: string, ledger: string?, said: string?, error: string? }
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
 local CASES_MS = 60000
+-- With the panel closed, cases are still read this often so the status bar can say what waits for you.
+local IDLE_CASES_MS = 300000
 local HELPER = tern.plugin.dir .. "/iskron.mjs"
 local HOME = tern.getenv("HOME") or ""
 
@@ -219,6 +225,72 @@ local function agents_view(cx: WindowCx): Node
 	return ui.section({ ui.span("Агенты ", "strong"), ui.span(tostring(#sessions), "muted num") }, rows)
 end
 
+local function case_title(realm: string, n: number): string?
+	for _, r in realms or {} do
+		if r.addr == realm then
+			for _, list in { r.open or {}, r.abandoned or {} } do
+				for _, c in list do
+					if c.n == n then
+						return c.title
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function waiting_count(): number
+	local total = 0
+	for _, r in realms or {} do
+		total += #(r.mine or {})
+	end
+	return total
+end
+
+-- What waits for the human: items addressed to the seats he holds himself, across every graph.
+local function mine_view(): Node
+	local head: { any } = { ui.span("Ждёт тебя", "strong") }
+	local rows: { Node } = {}
+	if not realms then
+		table.insert(rows, ui.text(ui.span(if cases_error then "Не прочитано." else "Читаю графы…", "muted")))
+		return ui.section(head, rows)
+	end
+	local unread: { string } = {}
+	for _, r in realms :: { Realm } do
+		if r.mine_error then
+			table.insert(unread, r.addr)
+		end
+		for _, m in r.mine or {} do
+			local first: { any } = {
+				ui.span("№" .. tostring(m.n) .. "  ", "num accent"),
+				ui.span(case_title(r.addr, m.n) or "дело"),
+				ui.span("  " .. r.addr, "muted"),
+			}
+			local second: { any } = {
+				ui.span((m.what or m.kind or "адресовано") .. (if m.by then " от " .. m.by else "") .. " · на роль " .. m.role, "muted"),
+			}
+			if m.asker_live == false then
+				table.insert(second, ui.span("  звавший ушёл", "warning"))
+			end
+			table.insert(rows, clickable(
+				ui.col({ ui.text(first), ui.text(second) }),
+				"m:" .. r.addr .. ":" .. tostring(m.n) .. ":" .. (m.key or tostring(m.entry)),
+				"case=" .. r.addr .. " " .. tostring(m.n)
+			))
+		end
+	end
+	local total = #rows
+	table.insert(head, ui.span("  " .. tostring(total), if total > 0 then "warning num" else "muted num"))
+	if total == 0 then
+		table.insert(rows, ui.text(ui.span("Ничего не ждёт.", "muted")))
+	end
+	if #unread > 0 then
+		table.insert(rows, ui.text(ui.span("Не проверены: " .. table.concat(unread, ", "), "muted")))
+	end
+	return ui.section(head, rows)
+end
+
 local function case_line(r: Realm, c: Case, abandoned: boolean): Node
 	local spans: { any } = {
 		ui.span("№" .. tostring(c.n) .. "  ", "num accent"),
@@ -318,7 +390,7 @@ local function view(cx: WindowCx): Node
 	if detail then
 		return detail_view(detail :: Detail)
 	end
-	return ui.col({ agents_view(cx), cases_view() })
+	return ui.col({ mine_view(), agents_view(cx), cases_view() })
 end
 
 -- The bottom bar stays in sight however far the view is scrolled.
@@ -398,22 +470,12 @@ local function load_cases()
 		if cx then
 			redraw(cx)
 		end
+		tern.chrome.refresh()
 	end)
 end
 
 local function open_case(realm: string, n: number)
-	local title = ""
-	for _, r in realms or {} do
-		if r.addr == realm then
-			for _, list in { r.open or {}, r.abandoned or {} } do
-				for _, c in list do
-					if c.n == n then
-						title = c.title
-					end
-				end
-			end
-		end
-	end
+	local title = case_title(realm, n) or ""
 	local d: Detail = { realm = realm, n = n, title = title }
 	detail = d
 	run_helper({ "read", realm, "№" .. tostring(n) }, 60000, function(value, err, cx)
@@ -483,6 +545,8 @@ tern.command({
 		poll(cx)
 	end,
 })
+-- ⌘⇧I is Tern's inbox; three modifiers keep clear of the app's own chords, as the SDK examples do.
+tern.bind(if tern.runtime.os == "macos" then "cmd+alt+shift+i" else "ctrl+alt+shift+i", "plugin.iskron.open")
 
 tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 	if ev.owner ~= tern.plugin.id then
@@ -526,10 +590,37 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 end)
 
 -- A canvas survives plugin reloads and restarts; resume polling for it, at window start and right after a reload.
-local function resume(cx: WindowCx?)
+-- Without the panel, cases are read every few minutes for the status bar.
+local background = false
+local function background_tick(_cx: WindowCx?)
+	if not polling then
+		load_cases()
+	end
+	tern.timer(IDLE_CASES_MS, background_tick)
+end
+local function start(cx: WindowCx?)
 	if cx and canvas_pane(cx) then
 		poll(cx)
 	end
+	if not background then
+		background = true
+		if not polling then
+			load_cases()
+		end
+		tern.timer(IDLE_CASES_MS, background_tick)
+	end
 end
-tern.on("window_start", resume)
-tern.timer(0, resume)
+tern.on("window_start", start)
+tern.timer(0, start)
+
+-- Status bar: what waits for you; a click opens the panel.
+tern.chrome.status(function(_pane)
+	local text = "Искрон"
+	local tone = "muted"
+	local n = waiting_count()
+	if n > 0 then
+		text ..= " · ждёт тебя " .. tostring(n)
+		tone = "warn"
+	end
+	return { { text = text, icon = "user", tone = tone, command = "plugin.iskron.open" } }
+end)

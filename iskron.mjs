@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Data for the Tern Iskron panel, read through the machine's iskron-bridge.
 //   node iskron.mjs agents             live bridge sessions (local daemon, no network)
-//   node iskron.mjs cases              open and abandoned cases of every graph (iskron_case at)
+//   node iskron.mjs cases              open and abandoned cases of every graph (iskron_case at), and what waits
+//                                      for the human: the addressed items on each seat he holds (iskron_orient board)
 //   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept)
 // Prints one JSON object on stdout: {ok: true, ...} or {ok: false, error}.
 import { execFile, spawn } from "node:child_process";
@@ -53,7 +54,7 @@ function agents() {
 
 // A minimal MCP stdio client of the bridge, limited to the tools the panel reads.
 function mcp() {
-	const child = spawn(process.execPath, [BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case"], {
+	const child = spawn(process.execPath, [BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case,iskron_orient,iskron_me"], {
 		stdio: ["pipe", "pipe", "ignore"],
 	});
 	const waiting = new Map();
@@ -135,11 +136,89 @@ function parseCases(text) {
 	return { open, abandoned };
 }
 
+// Graph board: a role line "  #3 👤 Title · cases=…", then its seats "    @aleph · … standing="<id>")".
+const ROLE_LINE = /^  #(\d+) (.*?) · cases=/;
+const SEAT_LINE = /^    (@\S+) · .*standing="([^"]+)"/;
+
+// The seats the human holds himself: holder is exactly his handle (agents carry "@handle:name"). His companion's
+// seat is the companion agent's, not his.
+function humanSeats(board, handle) {
+	const seats = [];
+	let role = null;
+	for (const line of board.split("\n")) {
+		const r = ROLE_LINE.exec(line);
+		if (r) {
+			role = { karta: r[1], title: r[2] };
+			continue;
+		}
+		const s = SEAT_LINE.exec(line);
+		if (s && role && s[1] === handle && !role.title.includes(`Спутник ${handle}`)) {
+			seats.push({ id: s[2], karta: role.karta, role: role.title });
+		}
+	}
+	return seats;
+}
+
+// Seat board, section "На месте: показано N из M": one line per item addressed to the seat, e.g.
+// "  №2 · ждут = частично · зовёт @aleph:x #9 «🤖 Coding agent» · [5] · приглашение: @aleph #8 👤 … · state=open ·
+//  asker_live=false · chain=1 · iskron_case(…, key="invite:…")".
+function addressed(board, seat) {
+	const items = [];
+	let inside = false;
+	for (const line of board.split("\n")) {
+		if (!line.startsWith(" ")) {
+			inside = /^(На месте|On seat)/.test(line);
+			continue;
+		}
+		const m = inside && /^  №(\d+) · (.*)$/.exec(line);
+		if (!m) continue;
+		const parts = m[2].split(" · ");
+		const field = (re) => parts.map((p) => re.exec(p)).find(Boolean);
+		const kind = field(/^(.+?) = (.+)$/);
+		const by = field(/^зовёт (?:\S+ #\d+ «(.+)»|(.+))$/);
+		const what = field(/^(приглашение|вопрос|ответ|предложение\S*|\S+): (.+)$/);
+		const entry = field(/^\[(\d+)\]$/);
+		const key = /key="([^"]+)"/.exec(line);
+		items.push({
+			n: Number(m[1]),
+			kind: kind ? kind[1] : null,
+			what: what ? what[1] : null,
+			by: by ? by[1] ?? by[2] : null,
+			entry: entry ? Number(entry[1]) : null,
+			// false: whoever asked has left; the item still waits, but nobody is listening for the answer.
+			asker_live: /asker_live=true/.test(line) ? true : /asker_live=false/.test(line) ? false : null,
+			role: seat.role,
+			key: key ? key[1] : null,
+		});
+	}
+	return items;
+}
+
+async function mine(c, realm, handle) {
+	const seats = humanSeats(await c.call("iskron_orient", { realm, lens: "board", scope: "graph" }), handle);
+	const items = [];
+	const seen = new Set();
+	for (const seat of seats) {
+		const board = await c.call("iskron_orient", { realm, lens: "board", standing: seat.id });
+		for (const item of addressed(board, seat)) {
+			const id = `${item.n} ${item.key ?? item.entry}`;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			items.push(item);
+		}
+	}
+	return items;
+}
+
 async function cases() {
 	const c = mcp();
 	try {
 		await c.open();
-		const list = await c.call("iskron_realm", { action: "list" });
+		const [list, who] = await Promise.all([
+			c.call("iskron_realm", { action: "list" }),
+			c.call("iskron_me", { action: "whoami" }),
+		]);
+		const handle = /handle (@\S+)/.exec(who)?.[1] ?? null;
 		const realms = [];
 		for (const line of list.split("\n")) {
 			const m = REALM_LINE.exec(line);
@@ -153,11 +232,18 @@ async function cases() {
 					Object.assign(r, parseCases(await c.call("iskron_case", { action: "at", realm: r.addr })));
 				} catch (e) {
 					r.error = e.message;
+					continue;
+				}
+				if (!handle) continue;
+				try {
+					r.mine = await mine(c, r.addr, handle);
+				} catch (e) {
+					r.mine_error = e.message;
 				}
 			}
 		};
 		await Promise.all(Array.from({ length: PARALLEL }, worker));
-		done({ ok: true, realms });
+		done({ ok: true, me: handle, realms });
 	} catch (e) {
 		done({ ok: false, error: e.message });
 	} finally {
