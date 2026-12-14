@@ -11,7 +11,7 @@ Open it from the palette (`⌘⇧P`): **Iskron: панель агентов и �
 
 Each section, and each graph's card under **Дела**, folds and unfolds with a click on its title (`▾`/`▸`); the counts stay in the head. Folds are kept in the plugin's `kv.json`, so they survive refreshes, reloads and other windows.
 
-Agents refresh every 5 s from the local bridge daemon (no network) while the panel is open; cases every 60 s through the bridge while it is open, every 5 min while it is closed (for the status bar).
+Agents refresh every 5 s from the local bridge daemon (no network) while the panel is open; cases every 10 min through the bridge while it is open, every 30 min while it is closed (for the status bar), and at once on «обновить». Every cases read counts against your Iskron usage (`iskron_me usage`), about 30 units each.
 
 ## How it works
 

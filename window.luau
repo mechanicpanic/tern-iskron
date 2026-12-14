@@ -44,9 +44,11 @@ type Screen = { case: Detail?, page: Page? }
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
-local CASES_MS = 60000
+-- Each cases read is one bridge session and about 30 units of the account's Iskron usage (measured 2026-12-14),
+-- so the graph is read rarely; «обновить» reads it at once.
+local CASES_MS = 600000
 -- With the panel closed, cases are still read this often so the status bar can say what waits for you.
-local IDLE_CASES_MS = 300000
+local IDLE_CASES_MS = 1800000
 local HELPER = tern.plugin.dir .. "/iskron.mjs"
 local HOME = tern.getenv("HOME") or ""
 
@@ -924,7 +926,7 @@ local function search(cx: WindowCx)
 	end)
 end
 
--- Agents every 5 s, cases every 60 s, only while the canvas is open in this window.
+-- Agents every 5 s, cases every 10 min, only while the canvas is open in this window.
 local function poll(cx: WindowCx)
 	if polling then
 		return
