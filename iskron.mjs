@@ -166,6 +166,16 @@ function humanSeats(board, handle) {
 	return seats;
 }
 
+// Every role's title by its number, from the same graph board: the panel names agents by the role they stand in.
+function roleTitles(board) {
+	const roles = {};
+	for (const line of board.split("\n")) {
+		const r = ROLE_LINE.exec(line);
+		if (r) roles[r[1]] = r[2];
+	}
+	return roles;
+}
+
 // Seat board, section "На месте: показано N из M": one line per item addressed to the seat, e.g.
 // "  №2 · ждут = частично · зовёт @aleph:x #9 «🤖 Coding agent» · [5] · приглашение: @aleph #8 👤 … · state=open ·
 //  asker_live=false · chain=1 · iskron_case(…, key="invite:…")".
@@ -207,7 +217,8 @@ const QUEUE = /^ОЧЕРЕДЬ \(зовут: (\d+)/m;
 // What is addressed to the human's own seats (invitations, questions, proposals) and how many questions stand
 // posed to each role he holds.
 async function mine(c, realm, handle) {
-	const seats = humanSeats(await c.call("iskron_orient", { realm, lens: "board", scope: "graph" }), handle);
+	const graph = await c.call("iskron_orient", { realm, lens: "board", scope: "graph" });
+	const seats = humanSeats(graph, handle);
 	const items = [];
 	const calling = [];
 	const seen = new Set();
@@ -223,7 +234,7 @@ async function mine(c, realm, handle) {
 		const n = Number(QUEUE.exec(await c.call("iskron_orient", { realm, focus: `#${seat.karta}` }))?.[1] ?? 0);
 		if (n > 0) calling.push({ karta: Number(seat.karta), role: seat.role, n });
 	}
-	return { items, calling };
+	return { items, calling, roles: roleTitles(graph) };
 }
 
 async function cases() {
@@ -255,6 +266,7 @@ async function cases() {
 					const got = await mine(c, r.addr, handle);
 					r.mine = got.items;
 					r.calling = got.calling;
+					r.roles = got.roles;
 				} catch (e) {
 					r.mine_error = e.message;
 				}

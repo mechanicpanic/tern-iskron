@@ -19,6 +19,8 @@ type Calling = { karta: number, role: string, n: number }
 type Realm = {
 	addr: string, rid: string, title: string, changed: string,
 	open: { Case }?, abandoned: { Case }?, error: string?, mine: { Mine }?, mine_error: string?, calling: { Calling }?,
+	-- Role titles by role number, read with the human's board; agents are named by the role they stand in.
+	roles: { [string]: string }?,
 }
 -- One thing said or done in a case, as iskron.mjs parses `history`: names are short, seats dropped.
 type Said = {
@@ -222,33 +224,78 @@ local function mentions(text: string?, words: { string }): boolean
 end
 
 -- The Tern pane running this session's harness: an agent block or a terminal in the same directory whose command
--- names the harness. The bridge reports no pane, so two such panes in one directory are told apart only by order.
-local function pane_of(cx: WindowCx, s: Session): number?
+-- names the harness. The bridge reports no pane, so two such panes in one directory are told apart only by order;
+-- `taken` keeps one pane from being claimed by two sessions in the same render.
+local function pane_of(cx: WindowCx, s: Session, taken: { [number]: boolean }): number?
 	local words = words_of(s.harness)
 	local ok, list = pcall(function()
 		return cx.agents:list()
 	end)
 	if ok then
 		for _, a in list do
-			if a.cwd == s.cwd and a.state ~= "exited" and mentions(a.command, words) then
+			if not taken[a.pane] and a.cwd == s.cwd and a.state ~= "exited" and mentions(a.command, words) then
 				return a.pane
 			end
 		end
 	end
 	for _, p in cx.session:panes() do
-		if p.cwd == s.cwd and (p.kind == "terminal" or p.kind == "agent") and (mentions(p.program, words) or mentions(p.title, words)) then
+		if not taken[p.pane] and p.cwd == s.cwd and (p.kind == "terminal" or p.kind == "agent")
+			and (mentions(p.program, words) or mentions(p.title, words)) then
 			return p.pane
 		end
 	end
 	return nil
 end
 
+-- The pane's own title when it says more than the harness's name (an agent block titles itself by its chat).
+local function pane_title(cx: WindowCx, pane: number, harness: string): string?
+	for _, p in cx.session:panes() do
+		if p.pane == pane then
+			local t = string.match(p.title or "", "^%s*(.-)%s*$") or ""
+			if t ~= "" and not mentions(t, words_of(harness)) and t ~= short_path(p.cwd or "") then
+				return t
+			end
+			return nil
+		end
+	end
+	return nil
+end
+
+-- A bridge place name is "<machine>.<repo>.<model>", with ".root-<hash>" when another agent already stands
+-- under that name. The machine is this one, so the panel shows "<repo> · <model>" and a short hash.
+local function agent_name(name: string): (string, string?)
+	local base, hash = string.match(name, "^(.-)%.root%-(%x+)$")
+	local whole = base or name
+	local repo, model = string.match(whole, "^[^.]+%.([^.]+)%.(.+)$")
+	return if repo and model then repo .. " · " .. model else whole, if hash then string.sub(hash, 1, 6) else nil
+end
+
+local function role_title(p: Place): string?
+	if not p.karta or not realms then
+		return nil
+	end
+	for _, r in realms do
+		if r.addr == p.realm then
+			return if r.roles then r.roles[p.karta] else nil
+		end
+	end
+	return nil
+end
+
+-- One place as the agent's name: the name and the role it stands in lead; where it stands follows, muted.
 local function place_line(p: Place): Node
+	local name, hash = agent_name(p.name)
 	local spans: { any } = {
 		ui.span(if p.listening then "● " else "○ ", if p.listening then "success" else "muted"),
-		ui.span(p.name, "mono"),
-		ui.span("  " .. p.realm .. (if p.karta then " #" .. p.karta else ""), "muted"),
+		ui.span(name, "strong"),
 	}
+	if hash then
+		table.insert(spans, ui.span(" ·" .. hash, "muted mono"))
+	end
+	local role = role_title(p)
+	if role then
+		table.insert(spans, ui.span("  " .. role, "accent"))
+	end
 	if p.pending and p.pending > 0 then
 		table.insert(spans, ui.span("  ждёт " .. tostring(p.pending), "warning"))
 	end
@@ -289,26 +336,53 @@ local function agents_view(cx: WindowCx): Node
 			table.insert(shown, { s = s, count = 1 })
 		end
 	end
+	local taken: { [number]: boolean } = {}
 	for _, item in shown do
 		local s = item.s
-		local pane = pane_of(cx, s)
-		local head: { any } = {
-			ui.span(s.harness, "strong"),
-			ui.span("  " .. short_path(s.cwd), "muted"),
-		}
-		if item.count > 1 then
-			table.insert(head, ui.span("  ×" .. tostring(item.count), "muted num"))
+		local pane = pane_of(cx, s, taken)
+		if pane then
+			taken[pane] = true
 		end
-		if not s.attached then
-			table.insert(head, ui.span("  отцеплена", "warning"))
+		-- The pane's title names a chat only when the row is one session.
+		local title = if pane and item.count == 1 then pane_title(cx, pane, s.harness) else nil
+		-- Where it runs: harness, directory, chat title, graph and role number; the name comes first.
+		local where = s.harness .. "  " .. short_path(s.cwd)
+		if title and #s.places > 0 then
+			where ..= "  «" .. title .. "»"
 		end
-		local row: { Node } = { ui.text(head) }
+		if #s.places > 0 then
+			local p = s.places[1]
+			where ..= "  " .. p.realm .. (if p.karta then " #" .. p.karta else "")
+		end
+		local first: Node
+		if #s.places > 0 then
+			first = place_line(s.places[1])
+		else
+			-- No place in a graph: the chat title, if the pane has one, is the only name; else the harness.
+			local head: { any } = if title
+				then { ui.span(title, "strong"), ui.span("  " .. where, "muted") }
+				else { ui.span(s.harness), ui.span("  " .. short_path(s.cwd), "muted") }
+			if item.count > 1 then
+				table.insert(head, ui.span("  ×" .. tostring(item.count), "muted num"))
+			end
+			first = ui.text(head)
+		end
+		local row: { Node } = { first }
 		if pane then
 			table.insert(row, 1, button("↗", "jump=" .. tostring(pane), "accent"))
 		end
 		local body: { Node } = { ui.row(row) }
-		for _, p in s.places do
-			table.insert(body, place_line(p))
+		if #s.places > 0 then
+			local meta: { any } = { ui.span(where, "muted") }
+			if not s.attached then
+				table.insert(meta, ui.span("  отцеплена", "warning"))
+			end
+			table.insert(body, ui.text(meta))
+			for i = 2, #s.places do
+				table.insert(body, place_line(s.places[i]))
+			end
+		elseif not s.attached then
+			table.insert(body, ui.text(ui.span("отцеплена", "warning")))
 		end
 		local node = ui.col(body)
 		if pane then
