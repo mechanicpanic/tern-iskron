@@ -1,6 +1,7 @@
 --!strict
 -- Iskron panel: a canvas with the bridge's live agents (every harness) and the open cases of every graph.
 -- Data comes from iskron.mjs, which reads the machine's iskron-bridge; nothing here writes to the graph.
+-- Answering a question opens an agent beside the panel with the human's word; the agent writes, he watches.
 local tern = require("tern")
 local ui = tern.ui
 
@@ -49,8 +50,16 @@ type Line = { d: number?, h: boolean?, t: string?, md: string? }
 type Page = {
 	realm: string, n: number?, lens: string, title: string?, kind: string?, lines: { Line }?, error: string?,
 }
--- What the panel shows over its list: a case or a page. Back pops one.
-type Screen = { case: Detail?, page: Page? }
+-- A node a question points at: what it is about (vimarsha_of) or what answers it (addressed_by).
+type Ref = { n: number, title: string }
+-- One question that calls a role, as iskron.mjs questions reads it; `desc` is the start of its text.
+type Question = {
+	n: number, title: string, genre: string, label: string, desc: string?, about: { Ref }, answers: { Ref },
+}
+-- Every question that calls one role the human holds in one graph.
+type Questions = { realm: string, karta: number, role: string, items: { Question }?, total: number?, error: string? }
+-- What the panel shows over its list: a case, a page or a role's questions. Back pops one.
+type Screen = { case: Detail?, page: Page?, questions: Questions? }
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
@@ -609,7 +618,7 @@ local function mine_view(): Node
 					ui.span("  вопросов: " .. tostring(q.n), "warning num"),
 				}),
 				"q:" .. r.addr .. ":" .. tostring(q.karta),
-				"node=" .. r.addr .. " " .. tostring(q.karta) .. " around"
+				"questions=" .. r.addr .. " " .. tostring(q.karta)
 			))
 		end
 	end
@@ -936,12 +945,119 @@ local function page_view(p: Page): Node
 	return ui.col(out)
 end
 
+-- Doubts and the other disputes want the human's choice; risks want accepting, lowering or releasing; hints, a nod.
+local QUESTION_GROUPS: { { string } } = {
+	{ "choice", "Ждут твоего решения", "" },
+	{ "risk", "Риски", "Принять как есть, снизить работой или отпустить, если уже не грозит." },
+	{ "hint", "Подсказки", "Принять к сведению или отпустить." },
+}
+
+local function refs(label: string, list: { Ref }, realm: string, tone: string): Node
+	local spans: { any } = { ui.span(label, tone) }
+	for i, r in list do
+		if i > 1 then
+			table.insert(spans, ui.span(" · ", "muted"))
+		end
+		table.insert(spans, ui.link(r.title, NODE_URL .. realm .. "/" .. tostring(r.n)))
+	end
+	return ui.text(spans)
+end
+
+local function question_card(qs: Questions, q: Question): Node
+	local url = NODE_URL .. qs.realm .. "/" .. tostring(q.n)
+	local head: { any } = { ui.link("#" .. tostring(q.n), url, "accent num"), ui.span("  "), ui.link(q.title, url, "strong") }
+	local body: { Node } = {}
+	if q.desc then
+		table.insert(body, ui.text(linked(q.desc :: string, qs.realm, "muted")))
+	end
+	if #q.about > 0 then
+		table.insert(body, refs("о чём: ", q.about, qs.realm, "muted"))
+	end
+	if #q.answers > 0 then
+		table.insert(body, refs("ответ в графе: ", q.answers, qs.realm, "success"))
+	end
+	local id = qs.realm .. " " .. tostring(qs.karta) .. " " .. tostring(q.n)
+	table.insert(body, ui.row({
+		button("ответить…", "qanswer=" .. id, "accent"),
+		button("разобрать с агентом", "qdiscuss=" .. id, "muted"),
+		button("снять…", "qdrop=" .. id, "muted"),
+		ui.badge(q.label, "muted"),
+	}))
+	return ui.card(head, body)
+end
+
+-- A role's questions, grouped by what they want of the human; those the graph already shows an answer to come first,
+-- since they likely only need closing. Each has its buttons: the panel itself still writes nothing.
+local function questions_view(qs: Questions): Node
+	local head: { any } = { ui.span(qs.role, "strong"), ui.span("  " .. qs.realm, "muted") }
+	if qs.total then
+		table.insert(head, ui.span("  " .. tostring(qs.total), "warning num"))
+	end
+	local out: { Node } = { ui.card(head, {
+		ui.text(ui.span(
+			"Вопросы, которые граф ставит этой роли и которые ещё зовут. «ответить…» — напиши ответ своими словами, "
+				.. "рядом откроется агент и запишет его в граф. «разобрать с агентом» — агент объяснит вопрос и предложит "
+				.. "варианты, ничего не записывая. «снять…» — вопрос не нужен или поставлен некорректно.",
+			"muted"
+		)),
+	}) }
+	if qs.error then
+		table.insert(out, ui.text(ui.span(qs.error :: string, "warning")))
+		return ui.col(out)
+	elseif not qs.items then
+		table.insert(out, ui.text(ui.span("Читаю…", "muted")))
+		return ui.col(out)
+	end
+	local items = qs.items :: { Question }
+	if #items == 0 then
+		table.insert(out, ui.text(ui.span("Ни один вопрос эту роль не зовёт.", "muted")))
+		return ui.col(out)
+	end
+	local answered: { Node } = {}
+	local groups: { [string]: { Node } } = { choice = {}, risk = {}, hint = {} }
+	for _, q in items do
+		local card = question_card(qs, q)
+		if #q.answers > 0 then
+			table.insert(answered, card)
+		else
+			table.insert(groups[if q.genre == "risk" or q.genre == "hint" then q.genre else "choice"], card)
+		end
+	end
+	local base = "q:" .. qs.realm .. "#" .. tostring(qs.karta) .. ":"
+	if #answered > 0 then
+		table.insert(answered, 1, ui.text(ui.span(
+			"К ним в графе уже есть ответ, а вопрос не закрыт: сверь и закрой, скорее всего хватит «ответить…» словом «да, отвечено».",
+			"muted"
+		)))
+		table.insert(out, foldable(base .. "answered", {
+			ui.span("Похоже, уже отвечены", "strong"),
+			ui.span("  " .. tostring(#answered - 1), "muted num"),
+		}, answered))
+	end
+	for _, g in QUESTION_GROUPS do
+		local list = groups[g[1]]
+		if #list > 0 then
+			local n = #list
+			if g[3] ~= "" then
+				table.insert(list, 1, ui.text(ui.span(g[3], "muted")))
+			end
+			table.insert(out, foldable(base .. g[1], { ui.span(g[2], "strong"), ui.span("  " .. tostring(n), "muted num") }, list))
+		end
+	end
+	if qs.total and (qs.total :: number) > #items then
+		table.insert(out, ui.text(ui.span("Прочитано " .. tostring(#items) .. " из " .. tostring(qs.total), "muted")))
+	end
+	return ui.col(out)
+end
+
 local function view(cx: WindowCx): Node
 	local here = top()
 	if here and here.case then
 		return detail_view(here.case :: Detail)
 	elseif here and here.page then
 		return page_view(here.page :: Page)
+	elseif here and here.questions then
+		return questions_view(here.questions :: Questions)
 	end
 	return ui.col({ mine_view(), agents_view(cx), cases_view() })
 end
@@ -1107,6 +1223,104 @@ local function open_page(realm: string, n: number?, lens: string, keep: Page?)
 	end)
 end
 
+-- The questions that call role `karta` in `realm`. `keep`: the list shown, replaced in place while it is read again.
+local function open_questions(realm: string, karta: number, keep: Questions?)
+	local role = "роль #" .. tostring(karta)
+	for _, r in realms or {} do
+		if r.addr == realm then
+			for _, c in r.calling or {} do
+				if c.karta == karta then
+					role = c.role
+				end
+			end
+		end
+	end
+	local qs: Questions = { realm = realm, karta = karta, role = role, items = keep and keep.items, total = keep and keep.total }
+	local screen: Screen = { questions = qs }
+	if keep then
+		stack[#stack] = screen
+	else
+		table.insert(stack, screen)
+	end
+	run_helper({ "questions", realm, tostring(karta) }, 60000, function(value, err, cx)
+		if value then
+			qs.items = value.items or {}
+			qs.total = value.total
+			qs.error = nil
+		else
+			qs.error = "Вопросы не прочитаны: " .. tostring(err)
+		end
+		if cx and top() == screen then
+			redraw(cx)
+		end
+	end)
+end
+
+-- An agent beside the panel, started on `prompt`, in the folder of a local agent that stands in `realm`
+-- (its project, its AGENTS.md), else in home. The agent is the one the user's agent settings name.
+local function start_agent(cx: WindowCx, realm: string, prompt: string)
+	local cwd = "~"
+	for _, s in sessions do
+		for _, p in s.places do
+			if p.realm == realm and cwd == "~" then
+				cwd = s.cwd
+			end
+		end
+	end
+	local ok, err = pcall(function()
+		cx.agents:start({ prompt = prompt, cwd = cwd, how = "split" })
+	end)
+	if ok then
+		cx:toast("info", "Агент открыт рядом", "Когда он запишет, нажми «обновить»")
+	else
+		cx:toast("error", "Агент не открылся", tostring(err))
+	end
+end
+
+-- The buttons of a question: what the human says, handed to an agent with where the question stands.
+local function on_question(cx: WindowCx, act: string, value: string)
+	local realm, karta, n = string.match(value, "^(%S+) (%d+) (%d+)$")
+	local here = top()
+	local qs = here and here.questions
+	if not realm or not qs then
+		return
+	end
+	local q: Question? = nil
+	for _, it in (qs :: Questions).items or {} do
+		if it.n == tonumber(n) then
+			q = it
+		end
+	end
+	if not q then
+		return
+	end
+	local what = "вопрос #" .. (n :: string) .. " «" .. (q :: Question).title .. "» в графе " .. (realm :: string)
+		.. " (поставлен моей роли «" .. (qs :: Questions).role .. "», #" .. (karta :: string) .. ")"
+	if act == "qdiscuss" then
+		start_agent(cx, realm, "Помоги мне ответить на " .. what .. ". Открой его и то, о чём он (iskron_look), "
+			.. "коротко объясни, в чём вопрос и что уже сделано, и предложи 2–3 варианта ответа с рекомендацией. "
+			.. "Ничего в граф не пиши, пока я не выберу.")
+		return
+	end
+	local answer = act == "qanswer"
+	cx:prompt({
+		placeholder = if answer then "Твой ответ на #" .. n else "Почему снимаешь #" .. n .. " (например: вопрос поставлен некорректно)",
+		action = if answer then "ответить" else "снять",
+	}):next(function(text, _err, pcx)
+		if not text or text == "" or not pcx then
+			return
+		end
+		if answer then
+			start_agent(pcx, realm :: string, "Мой ответ на " .. what .. ": «" .. (text :: string) .. "».\n\n"
+				.. "Открой вопрос (iskron_look), запиши мой ответ в граф по скиллу inquiry и закрой вопрос, если ответ его "
+				.. "закрывает; если не закрывает, скажи, чего не хватает. В конце одной строкой: что записал.")
+		else
+			start_agent(pcx, realm :: string, "Снимаю " .. what .. ". Причина: «" .. (text :: string) .. "».\n\n"
+				.. "Отпусти его по скиллу inquiry (visarjana с этой причиной) и одной строкой скажи, что записал.")
+		end
+	end)
+end
+
 local function realm_items(): { PickItem }
 	local items: { PickItem } = {}
 	for _, r in realms or {} do
@@ -1166,7 +1380,12 @@ local function search(cx: WindowCx)
 		end)
 	end
 	local here = top()
-	local realm = here and ((here.page and (here.page :: Page).realm) or (here.case and (here.case :: Detail).realm))
+	local realm = here
+		and (
+			(here.page and (here.page :: Page).realm)
+			or (here.case and (here.case :: Detail).realm)
+			or (here.questions and (here.questions :: Questions).realm)
+		)
 	if realm then
 		ask(realm, cx)
 		return
@@ -1226,8 +1445,9 @@ tern.command({
 		else
 			local opened, err = cx.canvas:open({
 				title = TITLE,
-				about = "Что ждёт тебя, твои агенты на всех машинах и дела, которые движутся. Только чтение: "
-					.. "клик по агенту переводит в его вкладку, клик по делу показывает его журнал.",
+				about = "Что ждёт тебя, твои агенты на всех машинах и дела, которые движутся. Сама панель в граф "
+					.. "не пишет: клик по агенту переводит в его вкладку, клик по делу показывает его журнал, "
+					.. "ответ на вопрос уходит агенту, которого панель откроет рядом.",
 				view = view(cx),
 				dock = dock(),
 				how = "beside",
@@ -1316,6 +1536,14 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 			open_page(realm, tonumber(n), lens)
 			redraw(cx)
 		end
+	elseif act == "questions" and value then
+		local realm, karta = string.match(value, "^(%S+) (%d+)$")
+		if realm and karta then
+			open_questions(realm, tonumber(karta) :: number)
+			redraw(cx)
+		end
+	elseif (act == "qanswer" or act == "qdiscuss" or act == "qdrop") and value then
+		on_question(cx, act, value)
 	elseif act == "order" then
 		newest_first = not newest_first
 		redraw(cx)
@@ -1327,6 +1555,9 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 		elseif here and here.page then
 			local p = here.page :: Page
 			open_page(p.realm, p.n, p.lens, p)
+		elseif here and here.questions then
+			local qs = here.questions :: Questions
+			open_questions(qs.realm, qs.karta, qs)
 		end
 		redraw(cx)
 	elseif act == "back" then

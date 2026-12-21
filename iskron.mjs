@@ -8,6 +8,7 @@
 //   node iskron.mjs node REALM N LENS  one node read one way: card (iskron_look) or a lens of iskron_orient
 //   node iskron.mjs graph REALM        the graph's overview (iskron_orient without focus)
 //   node iskron.mjs search REALM TEXT  nodes found by full text (iskron_search), one per row
+//   node iskron.mjs questions REALM KARTA  the questions that call a role (vimarshas posed to it, not released)
 // Prints one JSON object on stdout: {ok: true, ...} or {ok: false, error}.
 import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -538,6 +539,47 @@ async function search(realm, q) {
 	});
 }
 
+// The questions that call a role: vimarshas posed to it whose will is not released (visarjana) or accepted as is
+// (upeksha), the same set its overview counts as «зовут». One line per question, its main arrows under it:
+// "  📜 Можно ли клиентам: … (#311, vimarsha/samshaya · сомнение, An/Va/Ch, v2) · стрелки 3→ 0← — Медиа-модуль…"
+// "     ↳ vimarsha_of → 📡 Медиа, Attention и LTM в платформе (MediaEvent v1) (#302, phenomenon) — пересказ…"
+const CALLING_WILL = "chanda,adhimoksha,virodha";
+const QUESTION = /^ {2}(.+?) \(#(\d+), vimarsha\/([\w-]+) · ([^,]+), [^,]+, v\d+\)(?: · стрелки \d+→ \d+←)?(?: — (.*))?$/;
+const ARROW = /^ {5}↳ (\w+) → (.+?) \(#(\d+), [^)]+\)(?: — (.*))?$/;
+
+async function questions(realm, karta) {
+	if (!/^\d+$/.test(karta)) return done({ ok: false, error: "usage: questions REALM KARTA" });
+	await withBridge(async (c) => {
+		const items = [];
+		let total = 0;
+		for (let offset = 0; ; offset += 100) {
+			const text = await c.call("iskron_search", {
+				realm, q: "", node_type: "vimarsha", posed_to: karta, volitive_mode: CALLING_WILL,
+				include_description: true, limit: 100, offset,
+			});
+			const found = /^Найдено (?:\d+ из )?(\d+)/m.exec(text);
+			total = found ? Number(found[1]) : 0;
+			const before = items.length;
+			let item = null;
+			for (const line of text.split("\n")) {
+				const q = QUESTION.exec(line);
+				if (q) {
+					item = { n: Number(q[2]), title: q[1], genre: q[3], label: q[4], desc: q[5] ?? null, about: [], answers: [] };
+					items.push(item);
+					continue;
+				}
+				const a = item && ARROW.exec(line);
+				if (!a) continue;
+				const ref = { n: Number(a[3]), title: a[2] };
+				if (a[1] === "vimarsha_of") item.about.push(ref);
+				else if (a[1] === "addressed_by") item.answers.push(ref);
+			}
+			if (items.length >= total || items.length === before) break;
+		}
+		return { items, total };
+	});
+}
+
 // Every place the account's agents hold, in every graph and on every machine: iskron_channel's list, which costs no
 // Iskron usage (measured 2026-12-21). A place line, then its details:
 // "  @aleph/foresenta · #253 📡 Стюард репо media 能 · @aleph:theo — живой · слушает · сокет был 2026-12-21T11:49:10Z"
@@ -597,4 +639,5 @@ else if (mode === "read" && args.length === 2) await read(args[0], args[1]);
 else if (mode === "node" && args.length === 3) await node(args[0], args[1], args[2]);
 else if (mode === "graph" && args.length === 1) await graph(args[0]);
 else if (mode === "search" && args.length === 2) await search(args[0], args[1]);
-else done({ ok: false, error: "usage: iskron.mjs agents | fleet | cases | read REALM ROOM | node REALM N LENS | graph REALM | search REALM TEXT" });
+else if (mode === "questions" && args.length === 2) await questions(args[0], args[1]);
+else done({ ok: false, error: "usage: iskron.mjs agents | fleet | cases | read REALM ROOM | node REALM N LENS | graph REALM | search REALM TEXT | questions REALM KARTA" });
