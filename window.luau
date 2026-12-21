@@ -31,10 +31,16 @@ type Realm = {
 	-- Role titles by role number, read with the human's board; agents are named by the role they stand in.
 	roles: { [string]: string }?,
 }
+-- A question card (`ask`) with its options, the asker's recommendation and the answer it got, if any.
+type Ask = {
+	key: string, form: string?, options: { { id: string, label: string } }, rec: string?, why: string?, to: string?,
+	answer: { from: string?, at: string, choice: string?, label: string?, text: string?, accepted: boolean }?,
+}
 -- One thing said or done in a case, as iskron.mjs parses `history`: names are short, seats dropped.
 type Said = {
 	i: number, at: string, from: string?, to: string?, event: string?, body: string?,
 	record: { key: string, text: string, verdict: string }?,
+	ask: Ask?, answer: { reply: number?, choice: string?, label: string?, accepted: boolean }?, ack: { reply: number? }?,
 }
 type CaseView = {
 	title: string?, status: string?, lead: string?, members: { string }, waiting: string?, nodes: { string },
@@ -835,8 +841,67 @@ local function case_head(d: Detail, v: CaseView): Node
 	return ui.card(head, children)
 end
 
+-- A question card as the one asked sees it in Telegram: the question, its options with the asker's recommendation,
+-- and what was answered. The panel cannot answer: the graph takes an answer only from a seat of the asked role, and
+-- the panel's bridge session holds none of the human's (from_standing_unknown).
+local ISKRON_WINDOW = "https://app.iskron.ru/"
+local function ask_card(d: Detail, e: Said, a: Ask, stamp: string): Node
+	local head: { Span } = { ui.span(stamp, "muted"), ui.span(e.from or "платформа", "strong") }
+	table.insert(head, ui.span(" спрашивает" .. (if a.to then " " .. (a.to :: string) else ""), "muted"))
+	local children: { Node } = {}
+	if e.body then
+		table.insert(children, ui.md(md_links(e.body :: string, d.realm)))
+	end
+	local ans = a.answer
+	local rows: { Item } = {}
+	for _, o in a.options do
+		local chosen = ans ~= nil and ans.choice == o.id
+		local detail: { Span } = {}
+		if a.rec == o.id then
+			table.insert(detail, ui.span("★ советует " .. (e.from or "спросивший"), "accent"))
+		end
+		if chosen then
+			table.insert(detail, ui.span("  выбрано", "success"))
+		end
+		table.insert(rows, {
+			label = ui.span((if chosen then "● " else "○ ") .. o.label, if chosen then "strong" else nil),
+			detail = detail,
+			tone = if chosen then "success" else nil,
+		})
+	end
+	if #rows > 0 then
+		table.insert(children, ui.list(rows))
+	end
+	if a.why then
+		table.insert(children, ui.text(ui.span("Почему советует: " .. (a.why :: string), "muted")))
+	end
+	if ans then
+		local said: { any } = { ui.span("Ответ", "strong") }
+		if ans.label and #rows == 0 then
+			table.insert(said, ui.span("  " .. (ans.label :: string)))
+		end
+		table.insert(said, ui.span("  " .. (ans.from or "") .. " · " .. when(ans.at, true), "muted"))
+		table.insert(said, if ans.accepted
+			then ui.span("  · принят", "success")
+			else ui.span("  · ждёт, пока спросивший примет", "warning"))
+		table.insert(children, ui.text(said))
+		if ans.text then
+			table.insert(children, ui.md(md_links(ans.text :: string, d.realm)))
+		end
+	else
+		table.insert(children, ui.text({
+			ui.span("Ждёт ответа. ", "warning"),
+			ui.span("Ответ граф принимает только с места спрошенной роли, поэтому отсюда не ответить: в Telegram или в ", "muted"),
+			ui.link("окне Искрона", ISKRON_WINDOW),
+			ui.span(" — вариантом или своими словами.", "muted"),
+		}))
+	end
+	return with_role(ui.card(head, children), "iskron.ask")
+end
+
 -- What was said, as a conversation: each message a card with its text as markdown; entries, invitations and
--- other bare events between messages stay one quiet line each.
+-- other bare events between messages stay one quiet line each. A question card shows its round in one place, so
+-- the answer and its acceptance stay quiet lines.
 local function said_view(d: Detail, v: CaseView): { Node }
 	local items: { Node } = {}
 	local quiet: { Node } = {}
@@ -850,7 +915,22 @@ local function said_view(d: Detail, v: CaseView): { Node }
 	for k = 1, n do
 		local e = v.said[if newest_first then n + 1 - k else k]
 		local stamp = when(e.at, true) .. "  "
-		if e.body or e.record then
+		if e.ask then
+			flush()
+			table.insert(items, ask_card(d, e, e.ask :: Ask, stamp))
+		elseif e.ack and e.body then
+			flush()
+			table.insert(items, ui.card(
+				{ ui.span(stamp, "muted"), ui.span(e.from or "платформа", "strong"), ui.span("  · принял ответ", "muted") },
+				{ ui.md(md_links(e.body :: string, d.realm)) }
+			))
+		elseif e.answer or e.ack then
+			local who = if e.from then (e.from :: string) .. " · " else ""
+			local what = if e.answer
+				then "ответил" .. (if e.answer.label then ": " .. (e.answer.label :: string) else " своими словами")
+				else "принял ответ"
+			table.insert(quiet, ui.text(ui.span(stamp .. who .. what, "muted")))
+		elseif e.body or e.record then
 			flush()
 			local head: { Span } = { ui.span(stamp, "muted"), ui.span(e.from or "платформа", "strong") }
 			if e.to then

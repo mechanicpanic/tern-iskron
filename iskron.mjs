@@ -195,12 +195,13 @@ function addressed(board, seat) {
 		const kind = field(/^(.+?) = (.+)$/);
 		const by = field(/^зовёт (?:\S+ #\d+ «(.+)»|(.+))$/);
 		const what = field(/^(приглашение|вопрос|ответ|предложение\S*|\S+): (.+)$/);
+		const said = what ? (WHAT_RU[what[1]] ?? what[1]) : null;
 		const entry = field(/^\[(\d+)\]$/);
 		const key = /key="([^"]+)"/.exec(line);
 		items.push({
 			n: Number(m[1]),
 			kind: kind ? kind[1] : null,
-			what: what ? what[1] : null,
+			what: said,
 			by: by ? by[1] ?? by[2] : null,
 			entry: entry ? Number(entry[1]) : null,
 			// false: whoever asked has left; the item still waits, but nobody is listening for the answer.
@@ -211,6 +212,9 @@ function addressed(board, seat) {
 	}
 	return items;
 }
+
+// The board names some items by the case verb that made them.
+const WHAT_RU = { ask: "вопрос", invite: "приглашение", answer: "ответ", propose_close: "предложение закрыть" };
 
 // Graph board, sections «Ждут ведущего» ("  №21 Title · в нём никто не сидит") and «Дела»
 // ("  №20 Title · ведущий не назван · open.count=4 · signs=ownerless, lead_gone"). A case waiting for a lead, or one
@@ -394,6 +398,7 @@ function parseCase(ledger, said) {
 				from: p ? name(p[1]) : null,
 				to: p?.[3] ? name(p[3]) : null,
 				event: event && !rec ? shorten(event) : null,
+				raw: event,
 				record: rec ? { key: rec[1], text: shorten(rec[2]), verdict: rec[3] } : null,
 				lines: [],
 			};
@@ -404,12 +409,74 @@ function parseCase(ledger, said) {
 			cur.lines.push(line.replace(/^ {4}/, ""));
 		}
 	}
+	const asks = new Map();
+	const answers = new Map();
 	for (const e of view.said) {
 		const body = e.lines.join("\n").trim();
 		e.body = body ? shorten(body) : null;
 		delete e.lines;
+		const card = cardOf(e.raw);
+		delete e.raw;
+		if (!card) continue;
+		if (card.verb === "ask") {
+			e.ask = { key: card.key, form: card.form, options: card.options, rec: card.rec, why: card.why,
+				to: card.to && shorten(card.to), answer: null };
+			asks.set(e.i, e);
+		} else if (card.verb === "answer") {
+			const ask = asks.get(card.reply)?.ask;
+			const label = ask?.options.find((o) => o.id === card.choice)?.label;
+			e.answer = { reply: card.reply, choice: card.choice, label: label ?? card.choice, accepted: false };
+			if (ask) ask.answer = { from: e.from, at: e.at, choice: card.choice, label: e.answer.label, text: e.body, accepted: false };
+			answers.set(e.i, { said: e, ask });
+		} else {
+			const a = answers.get(card.reply);
+			e.ack = { reply: card.reply };
+			if (a) {
+				a.said.answer.accepted = true;
+				if (a.ask?.answer) a.ask.answer.accepted = true;
+			}
+		}
 	}
 	return view;
+}
+
+// Forms whose choices the API fixes, so the card does not list them.
+const FORM_OPTIONS = {
+	yes_no: [{ id: "yes", label: "да" }, { id: "no", label: "нет" }],
+	assignment: [{ id: "take", label: "беру" }, { id: "differs", label: "вижу иначе" }, { id: "not_mine", label: "не моё" }],
+};
+
+// A question card and its round as `history` prints the event, before names are shortened:
+// "ask · KEY · form=choice · options=ID — LABEL; ID — LABEL · recommendation=вариант: ID — причина: WHY · to=… = частично",
+// "answer · KEY · [5] · choice=ID · to=… = частично", "ack · KEY · [6] · … = ok".
+function cardOf(event) {
+	const m = event?.match(/^(ask|answer|ack) · (.*?)(?: = (\S+))?$/);
+	if (!m) return null;
+	const [key, ...parts] = m[2].split(" · ");
+	const card = { verb: m[1], key, form: null, options: [], rec: null, why: null, to: null, reply: null, choice: null };
+	for (const part of parts) {
+		const f = part.match(/^([a-z_]+)=(.*)$/);
+		if (!f) {
+			const r = part.match(/^\[(\d+)\]$/);
+			if (r) card.reply = Number(r[1]);
+			continue;
+		}
+		const [, k, v] = f;
+		if (k === "form") card.form = v;
+		else if (k === "to") card.to = v;
+		else if (k === "choice") card.choice = v;
+		else if (k === "options")
+			card.options = v.split("; ").map((o) => {
+				const d = o.indexOf(" — ");
+				return d < 0 ? { id: o, label: o } : { id: o.slice(0, d), label: o.slice(d + 3) };
+			});
+		else if (k === "recommendation") {
+			card.rec = v.match(/вариант: (\S+)/)?.[1] ?? null;
+			card.why = v.match(/причина: (.*)$/)?.[1] ?? null;
+		}
+	}
+	if (card.options.length === 0 && FORM_OPTIONS[card.form]) card.options = FORM_OPTIONS[card.form];
+	return card;
 }
 
 async function read(realm, room) {
