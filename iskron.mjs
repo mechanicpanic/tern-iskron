@@ -61,7 +61,7 @@ function agents() {
 function mcp() {
 	const child = spawn(
 		process.execPath,
-		[BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case,iskron_orient,iskron_me,iskron_look,iskron_search"],
+		[BRIDGE, "--no-browser", "--tools", "iskron_realm,iskron_case,iskron_orient,iskron_me,iskron_look,iskron_search,iskron_channel"],
 		{ stdio: ["pipe", "pipe", "ignore"] },
 	);
 	const waiting = new Map();
@@ -211,6 +211,29 @@ function addressed(board, seat) {
 	return items;
 }
 
+// Graph board, sections «Ждут ведущего» ("  №21 Title · в нём никто не сидит") and «Дела»
+// ("  №20 Title · ведущий не назван · open.count=4 · signs=ownerless, lead_gone"). A case waiting for a lead, or one
+// whose lead is gone, has nobody to move it: the panel moves it out of sight with whatever waits in it.
+function caseStates(board) {
+	const states = {};
+	let section = null;
+	for (const line of board.split("\n")) {
+		if (!line.startsWith(" ")) {
+			section = /^Ждут ведущего/.test(line) ? "lead" : /^Дела:/.test(line) ? "cases" : null;
+			continue;
+		}
+		const m = section && /^  №(\d+) (.*)$/.exec(line);
+		if (!m) continue;
+		const s = (states[m[1]] ??= { stale: false, lead: null });
+		if (section === "lead") s.stale = true;
+		const signs = / · signs=(.+?)(?: · |\s*$)/.exec(m[2]);
+		if (signs && /\blead_gone\b/.test(signs[1])) s.stale = true;
+		const lead = / · ведёт: (.+?) · /.exec(m[2]);
+		if (lead) s.lead = lead[1];
+	}
+	return states;
+}
+
 // The questions a role is asked in the graph: vimarshas posed to it, «ОЧЕРЕДЬ (зовут: N, …» of its overview.
 const QUEUE = /^ОЧЕРЕДЬ \(зовут: (\d+)/m;
 
@@ -219,6 +242,7 @@ const QUEUE = /^ОЧЕРЕДЬ \(зовут: (\d+)/m;
 async function mine(c, realm, handle) {
 	const graph = await c.call("iskron_orient", { realm, lens: "board", scope: "graph" });
 	const seats = humanSeats(graph, handle);
+	const states = caseStates(graph);
 	const items = [];
 	const calling = [];
 	const seen = new Set();
@@ -228,13 +252,15 @@ async function mine(c, realm, handle) {
 			const id = `${item.n} ${item.key ?? item.entry}`;
 			if (seen.has(id)) continue;
 			seen.add(id);
+			// Whoever called is gone and nobody leads the case: the item stands only because it was never declined.
+			item.orphan = item.asker_live === false && !!states[item.n]?.stale;
 			items.push(item);
 		}
 		if (calling.some((q) => q.karta === Number(seat.karta))) continue;
 		const n = Number(QUEUE.exec(await c.call("iskron_orient", { realm, focus: `#${seat.karta}` }))?.[1] ?? 0);
 		if (n > 0) calling.push({ karta: Number(seat.karta), role: seat.role, n });
 	}
-	return { items, calling, roles: roleTitles(graph) };
+	return { items, calling, roles: roleTitles(graph), states };
 }
 
 async function cases() {
@@ -267,6 +293,11 @@ async function cases() {
 					r.mine = got.items;
 					r.calling = got.calling;
 					r.roles = got.roles;
+					for (const c of r.open ?? []) {
+						const s = got.states[c.n];
+						c.stale = !!s?.stale;
+						c.lead = s?.lead ?? null;
+					}
 				} catch (e) {
 					r.mine_error = e.message;
 				}
@@ -507,11 +538,63 @@ async function search(realm, q) {
 	});
 }
 
+// Every place the account's agents hold, in every graph and on every machine: iskron_channel's list, which costs no
+// Iskron usage (measured 2026-12-21). A place line, then its details:
+// "  @aleph/foresenta · #253 📡 Стюард репо media 能 · @aleph:theo — живой · слушает · сокет был 2026-12-21T11:49:10Z"
+// "     🪪 gemini-4-neon-high · build=…, harness=antigravity-client, …"   "     📊 контекст 119k · модель glm-5.3-flash · 6ч назад"
+// "     💬 «медиадиета к 22.12» · 2026-12-21T11:41:05Z". The human's own seats (a bare @handle) are left out.
+const PLACE_LINE = /^ {2}(@\S+) · #(\d+) (.+?) · (@\S+) — (.+)$/;
+
+async function fleet() {
+	await withBridge(async (c) => {
+		const places = [];
+		let p = null;
+		for (const line of (await c.call("iskron_channel", { action: "list", realm: "*" })).split("\n")) {
+			const m = PLACE_LINE.exec(line);
+			if (m) {
+				p = null;
+				if (!m[4].includes(":")) continue;
+				const [state, ...flags] = m[5].split(" · ");
+				p = {
+					realm: m[1],
+					karta: m[2],
+					role: m[3].replace(/\s+[能主]$/u, ""),
+					holder: m[4],
+					name: m[4].slice(m[4].indexOf(":") + 1),
+					state,
+					listening: flags.includes("слушает"),
+					harness: null,
+					model: null,
+					ago: null,
+					status: null,
+					status_at: null,
+				};
+				places.push(p);
+				continue;
+			}
+			if (!p) continue;
+			let x;
+			if ((x = /^\s+🪪 (.*)$/u.exec(line))) {
+				p.harness = /harness=([^,\s]+)/.exec(x[1])?.[1] ?? null;
+				p.model = /^([^=·,]+?) · /.exec(x[1])?.[1] ?? null;
+			} else if ((x = /^\s+📊 (.*)$/u.exec(line))) {
+				p.model ??= /модель (\S+)/.exec(x[1])?.[1] ?? null;
+				p.ago = /· (\S+ назад)\s*$/.exec(x[1])?.[1] ?? null;
+			} else if ((x = /^\s+💬 «(.*)» · (\S+)\s*$/u.exec(line))) {
+				p.status = x[1];
+				p.status_at = x[2];
+			}
+		}
+		return { places };
+	});
+}
+
 const [mode, ...args] = process.argv.slice(2);
 if (mode === "agents") agents();
 else if (mode === "cases") await cases();
+else if (mode === "fleet") await fleet();
 else if (mode === "read" && args.length === 2) await read(args[0], args[1]);
 else if (mode === "node" && args.length === 3) await node(args[0], args[1], args[2]);
 else if (mode === "graph" && args.length === 1) await graph(args[0]);
 else if (mode === "search" && args.length === 2) await search(args[0], args[1]);
-else done({ ok: false, error: "usage: iskron.mjs agents | cases | read REALM ROOM | node REALM N LENS | graph REALM | search REALM TEXT" });
+else done({ ok: false, error: "usage: iskron.mjs agents | fleet | cases | read REALM ROOM | node REALM N LENS | graph REALM | search REALM TEXT" });

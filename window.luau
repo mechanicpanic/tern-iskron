@@ -9,10 +9,18 @@ type Place = {
 	satellite: boolean, last: string?, pending: number?,
 }
 type Session = { id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place } }
-type Case = { n: number, title: string, state: string, at: string, rest: string? }
+-- `stale`: nobody leads the case or nobody sits in it, so nothing in it moves.
+type Case = { n: number, title: string, state: string, at: string, rest: string?, stale: boolean?, lead: string? }
 -- An item addressed to a seat the human holds himself: an invitation into a case, a question, a proposal to close.
+-- `orphan`: whoever called is gone and the case has no lead; it stands only because nobody declined it.
 type Mine = {
 	n: number, kind: string?, what: string?, by: string?, entry: number?, asker_live: boolean?, role: string, key: string?,
+	orphan: boolean?,
+}
+-- A place an agent holds in some graph, on any machine: what iskron.mjs fleet reads from the account's places.
+type FleetPlace = {
+	realm: string, karta: string, role: string, holder: string, name: string, state: string, listening: boolean,
+	harness: string?, model: string?, ago: string?, status: string?, status_at: string?,
 }
 -- A role the human holds and how many questions stand posed to it in the graph.
 type Calling = { karta: number, role: string, n: number }
@@ -46,6 +54,8 @@ type Screen = { case: Detail?, page: Page? }
 
 local TITLE = "Искрон"
 local AGENTS_MS = 5000
+-- The account's places on every machine; reading them costs no Iskron usage (measured 2026-12-21).
+local FLEET_MS = 60000
 -- Each cases read is one bridge session and about 30 units of the account's Iskron usage (measured 2026-12-14),
 -- so the graph is read rarely; «обновить» reads it at once.
 local CASES_MS = 600000
@@ -65,12 +75,13 @@ end
 
 local sessions: { Session } = {}
 local agents_error: string? = nil
+local fleet: { FleetPlace }? = nil
+local fleet_error: string? = nil
 local realms: { Realm }? = nil
 local cases_error: string? = nil
 local cases_at: string? = nil
 local cases_busy = false
 local stack: { Screen } = {}
-local show_abandoned: { [string]: boolean } = {}
 -- A case reads newest first: what it is at now matters most when you open it.
 local newest_first = true
 local polling = false
@@ -111,10 +122,12 @@ do
 end
 
 -- A section (or card) whose first head span, the title, folds and unfolds it; counts stay in sight.
-local function foldable(id: string, head: { any }, children: { Node }, card: boolean?): Node
-	local shut = folded[id] == true
+-- One shut until opened keeps "open:<id>" in kv instead, so the link route toggles both kinds alike.
+local function foldable(id: string, head: { any }, children: { Node }, card: boolean?, shut_at_first: boolean?): Node
+	local key = if shut_at_first then "open:" .. id else id
+	local shut = if shut_at_first then folded[key] ~= true else folded[key] == true
 	local title = head[1] :: Span
-	head[1] = ui.link((if shut then "▸ " else "▾ ") .. title.t, FOLD .. id, title.s)
+	head[1] = ui.link((if shut then "▸ " else "▾ ") .. title.t, FOLD .. key, title.s)
 	local body = if shut then {} else children
 	return if card then ui.card(head, body) else ui.section(head, body)
 end
@@ -196,15 +209,57 @@ local function when(iso: string?, with_time: boolean?): string
 	return os.date(if with_time then "%d.%m %H:%M" else "%d.%m", at) :: string
 end
 
+-- Whole days since "2026-12-07 12:40Z" (UTC); nil when it does not parse.
+local function days_since(iso: string?): number?
+	local y, mo, d = string.match(iso or "", "^(%d+)-(%d+)-(%d+)")
+	if not y then
+		return nil
+	end
+	local now = os.date("!*t") :: any
+	local today = os.time({ year = now.year, month = now.month, day = now.day, hour = 12 })
+	local then_ = os.time({ year = tonumber(y) :: number, month = tonumber(mo) :: number, day = tonumber(d) :: number, hour = 12 })
+	return (today - then_) // 86400
+end
+
+-- A case without a move for this long reads as idle on the main screen, whoever leads it.
+local IDLE_DAYS = 14
+
 -- Words the harness's own command line carries, so a bridge session can be matched to a Tern pane.
 local HARNESS_WORDS: { [string]: { string } } = {
 	["claude-code"] = { "claude" },
 	["omp-coding-agent"] = { "omp" },
+	["pi-iskron"] = { "omp" },
 	["antigravity-client"] = { "agy", "antigravity", "gemini" },
 	["hermes-agent"] = { "hermes" },
 	["codex"] = { "codex" },
 	["opencode"] = { "opencode" },
 }
+
+-- What a person calls the program behind a bridge client name; the bridge reports only the MCP client's name.
+local HARNESS_LABEL: { [string]: string } = {
+	["claude-code"] = "Claude Code",
+	["omp-coding-agent"] = "omp",
+	["pi-iskron"] = "omp",
+	["antigravity-client"] = "Antigravity",
+	["hermes-agent"] = "Hermes",
+	["nks-agents"] = "облако Искрона",
+	["codex"] = "Codex",
+	["opencode"] = "opencode",
+}
+
+-- A session's program and where it runs, in a person's words: "omp · omp-optchat", "Hermes · фоновый агент".
+-- Hermes runs under its own supervisor from the home directory; a client at "/" is a desktop app, not a project.
+local function session_label(s: Session): string
+	local label = HARNESS_LABEL[s.harness] or s.harness
+	if s.harness == "hermes-agent" then
+		return label .. " · фоновый агент"
+	elseif s.cwd == "/" then
+		return label .. " · приложение"
+	elseif s.cwd == HOME or s.cwd == "" then
+		return label
+	end
+	return label .. " · " .. (string.match(s.cwd, "([^/]+)/*$") or s.cwd)
+end
 
 local function words_of(harness: string): { string }
 	return HARNESS_WORDS[harness] or { (string.match(harness, "^[^-]+") or harness) }
@@ -305,95 +360,166 @@ local function place_line(p: Place): Node
 	return ui.text(spans)
 end
 
+-- One agent's place, on any machine, as a card: name and role, what it said it is doing, then where it runs.
+-- `here`: this machine's bridge session holding the place, which may have a Tern pane to jump to.
+local function fleet_card(cx: WindowCx, fp: FleetPlace, here: Session?, place: Place?, taken: { [number]: boolean }): Node
+	local name, hash = agent_name(fp.name)
+	local head: { any } = {
+		ui.span(if fp.listening then "● " else "○ ", if fp.listening then "success" else "muted"),
+		ui.span(name, "strong"),
+	}
+	if hash then
+		table.insert(head, ui.span(" ·" .. hash, "muted mono"))
+	end
+	table.insert(head, ui.span("  " .. fp.role, "accent"))
+	local body: { Node } = {}
+	if fp.status then
+		table.insert(body, ui.text({ ui.span(fp.status), ui.span("  " .. when(fp.status_at), "muted num") }))
+	end
+	local pane = if here then pane_of(cx, here, taken) else nil
+	local chips: { Node } = {}
+	if pane then
+		taken[pane] = true
+		table.insert(chips, button("↗ перейти", "jump=" .. tostring(pane), "accent"))
+	end
+	local where = if fp.harness == "nks-agents" then "облако" elseif here then "здесь" else "не на этой машине"
+	table.insert(chips, ui.badge(where, if here then "success" else "muted"))
+	if fp.state ~= "живой" then
+		table.insert(chips, ui.badge(fp.state, "warning"))
+	end
+	if place and place.pending and place.pending > 0 then
+		table.insert(chips, ui.badge("ждёт " .. tostring(place.pending), "warning"))
+	end
+	local meta: { string } = { HARNESS_LABEL[fp.harness or ""] or fp.harness or "?" }
+	if fp.model then
+		table.insert(meta, fp.model)
+	end
+	table.insert(meta, fp.realm)
+	if here then
+		table.insert(meta, short_path(here.cwd))
+		local title = if pane then pane_title(cx, pane, here.harness) else nil
+		if title then
+			table.insert(meta, "«" .. title .. "»")
+		end
+	end
+	table.insert(chips, ui.text(ui.span(table.concat(meta, " · "), "muted")))
+	table.insert(body, ui.row(chips))
+	local card = ui.card(head, body)
+	return if pane then clickable(card, "a:" .. fp.holder .. fp.realm, "jump=" .. tostring(pane)) else card
+end
+
 local function agents_view(cx: WindowCx): Node
 	local rows: { Node } = {}
 	if agents_error then
 		table.insert(rows, ui.text(ui.span(agents_error, "error")))
 	end
-	-- Sessions with a place first, then by harness and directory.
+	if fleet_error then
+		table.insert(rows, ui.text(ui.span(fleet_error, "error")))
+	end
+	-- This machine's sessions by the names of the places they hold.
+	local here: { [string]: { s: Session, p: Place } } = {}
+	for _, s in sessions do
+		for _, p in s.places do
+			here[p.name] = { s = s, p = p }
+		end
+	end
+	local taken: { [number]: boolean } = {}
+	local shown: { [string]: boolean } = {}
+	local count = 0
+	-- Every machine's agents, from the account's places: listening first, then this machine's, then by name.
+	-- A cloud agent's loop stands as "<name>.loop" beside it on the same role: one card, not two.
 	-- Decoded JSON arrays carry a protected metatable, which table.clone refuses.
+	local held: { [string]: boolean } = {}
+	for _, fp in fleet or {} do
+		held[fp.realm .. "#" .. fp.karta .. " " .. fp.name] = true
+	end
+	local places: { FleetPlace } = {}
+	for _, fp in fleet or {} do
+		local base = string.match(fp.name, "^(.+)%.loop$")
+		if not (base and held[fp.realm .. "#" .. fp.karta .. " " .. base]) then
+			table.insert(places, fp)
+		end
+	end
+	table.sort(places, function(a, b)
+		if a.listening ~= b.listening then
+			return a.listening
+		end
+		if (here[a.name] ~= nil) ~= (here[b.name] ~= nil) then
+			return here[a.name] ~= nil
+		end
+		return a.name < b.name
+	end)
+	for _, fp in places do
+		local h = here[fp.name]
+		shown[fp.name] = true
+		count += 1
+		table.insert(rows, fleet_card(cx, fp, if h then h.s else nil, if h then h.p else nil, taken))
+	end
+	-- This machine's sessions the account's places did not cover: one with a place before the places are read,
+	-- and any without a place, which differ only by pid: one line per program and directory, with a count.
 	local sorted: { Session } = {}
 	for _, s in sessions do
 		table.insert(sorted, s)
 	end
 	table.sort(sorted, function(a, b)
-		if (#a.places > 0) ~= (#b.places > 0) then
-			return #a.places > 0
-		end
 		if a.harness ~= b.harness then
 			return a.harness < b.harness
 		end
 		return a.cwd < b.cwd
 	end)
-	-- Sessions without a place differ only by pid: one row per harness and directory, with a count.
-	local shown: { { s: Session, count: number } } = {}
+	local placeless: { { s: Session, count: number } } = {}
 	for _, s in sorted do
-		local last = shown[#shown]
-		if last and #s.places == 0 and #last.s.places == 0 and last.s.harness == s.harness
-			and last.s.cwd == s.cwd and last.s.attached == s.attached then
-			last.count += 1
+		if #s.places > 0 then
+			if not shown[s.places[1].name] then
+				count += 1
+				local pane = pane_of(cx, s, taken)
+				local row: { Node } = {}
+				if pane then
+					taken[pane] = true
+					table.insert(row, button("↗", "jump=" .. tostring(pane), "accent"))
+				end
+				table.insert(row, place_line(s.places[1]))
+				table.insert(rows, ui.row(row))
+			end
 		else
-			table.insert(shown, { s = s, count = 1 })
+			local last = placeless[#placeless]
+			if last and last.s.harness == s.harness and last.s.cwd == s.cwd then
+				last.count += 1
+			else
+				table.insert(placeless, { s = s, count = 1 })
+			end
 		end
 	end
-	local taken: { [number]: boolean } = {}
-	for _, item in shown do
-		local s = item.s
-		local pane = pane_of(cx, s, taken)
-		if pane then
-			taken[pane] = true
-		end
-		-- The pane's title names a chat only when the row is one session.
-		local title = if pane and item.count == 1 then pane_title(cx, pane, s.harness) else nil
-		-- Where it runs: harness, directory, chat title, graph and role number; the name comes first.
-		local where = s.harness .. "  " .. short_path(s.cwd)
-		if title and #s.places > 0 then
-			where ..= "  «" .. title .. "»"
-		end
-		if #s.places > 0 then
-			local p = s.places[1]
-			where ..= "  " .. p.realm .. (if p.karta then " #" .. p.karta else "")
-		end
-		local first: Node
-		if #s.places > 0 then
-			first = place_line(s.places[1])
-		else
-			-- No place in a graph: the chat title, if the pane has one, is the only name; else the harness.
-			local head: { any } = if title
-				then { ui.span(title, "strong"), ui.span("  " .. where, "muted") }
-				else { ui.span(s.harness), ui.span("  " .. short_path(s.cwd), "muted") }
+	if #placeless > 0 then
+		table.insert(rows, ui.rule({ ui.span("здесь, но не стоят в графе", "muted") }))
+		for _, item in placeless do
+			local s = item.s
+			local pane = pane_of(cx, s, taken)
+			-- No place, so no agent name: the chat title if the pane has one, else the program and folder.
+			local title = if pane and item.count == 1 then pane_title(cx, pane, s.harness) else nil
+			local label = session_label(s)
+			local spans: { any } = if title
+				then { ui.span(title), ui.span("  " .. label, "muted") }
+				else { ui.span(label, "muted") }
 			if item.count > 1 then
-				table.insert(head, ui.span("  ×" .. tostring(item.count), "muted num"))
+				table.insert(spans, ui.span("  ×" .. tostring(item.count), "muted num"))
 			end
-			first = ui.text(head)
-		end
-		local row: { Node } = { first }
-		if pane then
-			table.insert(row, 1, button("↗", "jump=" .. tostring(pane), "accent"))
-		end
-		local body: { Node } = { ui.row(row) }
-		if #s.places > 0 then
-			local meta: { any } = { ui.span(where, "muted") }
 			if not s.attached then
-				table.insert(meta, ui.span("  отцеплена", "warning"))
+				table.insert(spans, ui.span("  отцеплена", "warning"))
 			end
-			table.insert(body, ui.text(meta))
-			for i = 2, #s.places do
-				table.insert(body, place_line(s.places[i]))
+			local row: { Node } = {}
+			if pane then
+				taken[pane] = true
+				table.insert(row, button("↗", "jump=" .. tostring(pane), "accent"))
 			end
-		elseif not s.attached then
-			table.insert(body, ui.text(ui.span("отцеплена", "warning")))
+			table.insert(row, ui.text(spans))
+			table.insert(rows, ui.row(row))
 		end
-		local node = ui.col(body)
-		if pane then
-			node = clickable(node, "s:" .. s.id, "jump=" .. tostring(pane))
-		end
-		table.insert(rows, node)
 	end
-	if #rows == 0 then
-		table.insert(rows, ui.text(ui.span("На мосту нет сессий.", "muted")))
+	if count == 0 and #placeless == 0 and not fleet_error then
+		table.insert(rows, ui.text(ui.span(if fleet then "Агентов нет." else "Читаю места агентов…", "muted")))
 	end
-	return foldable("agents", { ui.span("Агенты ", "strong"), ui.span(tostring(#sessions), "muted num") }, rows)
+	return foldable("agents", { ui.span("Агенты ", "strong"), ui.span(tostring(count), "muted num") }, rows)
 end
 
 local function case_title(realm: string, n: number): string?
@@ -411,10 +537,15 @@ local function case_title(realm: string, n: number): string?
 	return nil
 end
 
+-- What waits for the human and can still move: an orphaned invitation is left out.
 local function waiting_count(): number
 	local total = 0
 	for _, r in realms or {} do
-		total += #(r.mine or {})
+		for _, m in r.mine or {} do
+			if not m.orphan then
+				total += 1
+			end
+		end
 	end
 	return total
 end
@@ -431,7 +562,9 @@ local function mine_view(): Node
 	local asks: { Node } = {}
 	local invites: { Node } = {}
 	local other: { Node } = {}
+	local orphans: { Node } = {}
 	local roles: { Node } = {}
+	local questions = 0
 	local gone = false
 	local unread: { string } = {}
 	for _, r in realms :: { Realm } do
@@ -456,7 +589,9 @@ local function mine_view(): Node
 				"case=" .. r.addr .. " " .. tostring(m.n)
 			)
 			local key = m.key or ""
-			if m.what == "вопрос" or string.sub(key, 1, 4) == "ask:" then
+			if m.orphan then
+				table.insert(orphans, row)
+			elseif m.what == "вопрос" or string.sub(key, 1, 4) == "ask:" then
 				table.insert(asks, row)
 			elseif m.what == "приглашение" or string.sub(key, 1, 7) == "invite:" then
 				table.insert(invites, row)
@@ -466,6 +601,7 @@ local function mine_view(): Node
 			end
 		end
 		for _, q in r.calling or {} do
+			questions += q.n
 			table.insert(roles, clickable(
 				ui.text({
 					ui.span(q.role),
@@ -494,11 +630,29 @@ local function mine_view(): Node
 		then "Приглашение стоит, пока ты не войдёшь; снять его может только звавший."
 		else nil)
 	group("Прочее", other)
-	group("Вопросы на твои роли в графе", roles)
 	local total = #asks + #invites + #other
 	table.insert(head, ui.span("  " .. tostring(total), if total > 0 then "warning num" else "muted num"))
-	if total == 0 and #roles == 0 then
+	if total == 0 then
 		table.insert(rows, ui.text(ui.span("Ничего не ждёт.", "muted")))
+	end
+	-- Out of the count, shut until opened: what nobody can move but you, and the graph's standing questions.
+	if #orphans > 0 then
+		local n = #orphans
+		table.insert(orphans, 1, ui.text(ui.span(
+			"Звавший агент ушёл, в деле никого и нет ведущего; дело открыто только из-за этого приглашения. "
+				.. "Граф даёт снять его только тебе самому, со своего места.",
+			"muted"
+		)))
+		table.insert(rows, foldable("orphans", {
+			ui.span("Брошенные приглашения", "muted"),
+			ui.span("  " .. tostring(n), "muted num"),
+		}, orphans, nil, true))
+	end
+	if #roles > 0 then
+		table.insert(rows, foldable("questions", {
+			ui.span("Открытые вопросы на твои роли", "muted"),
+			ui.span("  " .. tostring(questions), "muted num"),
+		}, roles, nil, true))
 	end
 	if #unread > 0 then
 		table.insert(rows, ui.text(ui.span("Не проверены: " .. table.concat(unread, ", "), "muted")))
@@ -535,45 +689,60 @@ local function cases_view(): Node
 		end
 		return foldable("cases", head, children)
 	end
+	-- A graph gets a card only for cases that move: someone leads them or sits in them, and they moved lately.
+	-- The rest and the abandoned ones (closed, a remainder left) go to one section shut until opened; graphs with
+	-- nothing moving go to one line.
 	local quiet: { string } = {}
 	local unread: { string } = {}
+	local idle: { Node } = {}
+	local idle_n = 0
 	for _, r in realms :: { Realm } do
-		local open = r.open or {}
-		local abandoned = r.abandoned or {}
+		local live: { Node } = {}
+		local still: { Node } = {}
+		for _, c in r.open or {} do
+			local quiet_long = (days_since(c.at) or 0) > IDLE_DAYS
+			table.insert(if c.stale or quiet_long then still else live, case_line(r, c, false))
+		end
+		for _, c in r.abandoned or {} do
+			table.insert(still, case_line(r, c, true))
+		end
 		if r.error then
 			table.insert(unread, r.addr)
-		elseif #open == 0 and #abandoned == 0 then
+		elseif #live == 0 then
 			table.insert(quiet, r.addr)
 		else
-			local lines: { Node } = {}
-			for _, c in open do
-				table.insert(lines, case_line(r, c, false))
-			end
-			if #abandoned > 0 then
-				-- A section's `collapsed` prop did not fold it in a canvas, so the panel keeps the toggle itself.
-				local shown = show_abandoned[r.addr] == true
-				table.insert(lines, clickable(
-					ui.text(ui.span((if shown then "▾ " else "▸ ") .. "брошены с остатком: " .. tostring(#abandoned), "muted")),
-					"ab:" .. r.addr,
-					"abandoned=" .. r.addr
-				))
-				if shown then
-					for _, c in abandoned do
-						table.insert(lines, case_line(r, c, true))
-					end
-				end
-			end
 			table.insert(children, foldable("realm:" .. r.addr, {
 				ui.span(r.addr, "strong"),
 				ui.span("  " .. r.title, "muted"),
-				ui.span("  открыто " .. tostring(#open), if #open > 0 then "accent" else "muted"),
+				ui.span("  в работе " .. tostring(#live), "accent"),
 				ui.span("  "),
 				ui.link("обзор", GRAPH_URL .. r.addr, "muted"),
-			}, lines, true))
+			}, live, true))
+		end
+		if #still > 0 then
+			idle_n += #still
+			table.insert(idle, ui.text({ ui.link(r.addr, GRAPH_URL .. r.addr, "strong"), ui.span("  " .. r.title, "muted") }))
+			for _, row in still do
+				table.insert(idle, row)
+			end
 		end
 	end
+	if #children == 0 and not cases_error then
+		table.insert(children, ui.text(ui.span("Ни одно дело сейчас не движется.", "muted")))
+	end
+	if idle_n > 0 then
+		table.insert(idle, 1, ui.text(ui.span(
+			"В деле никого, ушёл ведущий или больше двух недель без движения; брошенные закрыты, но в них остался "
+				.. "неразобранный остаток.",
+			"muted"
+		)))
+		table.insert(children, foldable("idle", {
+			ui.span("Без движения", "muted"),
+			ui.span("  " .. tostring(idle_n), "muted num"),
+		}, idle, nil, true))
+	end
 	if #quiet > 0 then
-		local spans: { any } = { ui.span("Без открытых дел: ", "muted") }
+		local spans: { any } = { ui.span("Тихо: ", "muted") }
 		for k, addr in quiet do
 			if k > 1 then
 				table.insert(spans, ui.span(", ", "muted"))
@@ -847,6 +1016,20 @@ local function load_agents()
 	end)
 end
 
+local function load_fleet()
+	run_helper({ "fleet" }, 30000, function(value, err, cx)
+		if value then
+			fleet = value.places or {}
+			fleet_error = nil
+		else
+			fleet_error = "Места агентов не прочитаны: " .. tostring(err)
+		end
+		if cx then
+			redraw(cx)
+		end
+	end)
+end
+
 local function load_cases()
 	if cases_busy then
 		return
@@ -1000,14 +1183,16 @@ local function search(cx: WindowCx)
 	end)
 end
 
--- Agents every 5 s, cases every 10 min, only while the canvas is open in this window.
+-- This machine's agents every 5 s, every machine's every minute, cases every 10 min, only while the canvas is open.
 local function poll(cx: WindowCx)
 	if polling then
 		return
 	end
 	polling = true
 	local since_cases = 0
+	local since_fleet = 0
 	load_agents()
+	load_fleet()
 	load_cases()
 	local function tick(tcx: WindowCx?)
 		if not tcx or not canvas_pane(tcx) then
@@ -1015,7 +1200,12 @@ local function poll(cx: WindowCx)
 			return
 		end
 		since_cases += AGENTS_MS
+		since_fleet += AGENTS_MS
 		load_agents()
+		if since_fleet >= FLEET_MS then
+			since_fleet = 0
+			load_fleet()
+		end
 		if since_cases >= CASES_MS then
 			since_cases = 0
 			load_cases()
@@ -1036,7 +1226,7 @@ tern.command({
 		else
 			local opened, err = cx.canvas:open({
 				title = TITLE,
-				about = "Агенты моста iskron-bridge всех харнессов и открытые дела графов. Только чтение: "
+				about = "Что ждёт тебя, твои агенты на всех машинах и дела, которые движутся. Только чтение: "
 					.. "клик по агенту переводит в его вкладку, клик по делу показывает его журнал.",
 				view = view(cx),
 				dock = dock(),
@@ -1126,9 +1316,6 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 			open_page(realm, tonumber(n), lens)
 			redraw(cx)
 		end
-	elseif act == "abandoned" and value then
-		show_abandoned[value] = not show_abandoned[value]
-		redraw(cx)
 	elseif act == "order" then
 		newest_first = not newest_first
 		redraw(cx)
@@ -1154,6 +1341,7 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 		search(cx)
 	elseif act == "refresh" and polling then
 		load_agents()
+		load_fleet()
 		load_cases()
 		redraw(cx)
 	end
