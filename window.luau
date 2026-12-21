@@ -1365,6 +1365,7 @@ local function load_agents()
 		if cx then
 			redraw(cx)
 		end
+		tern.chrome.refresh()
 	end)
 end
 
@@ -1379,6 +1380,7 @@ local function load_fleet()
 		if cx then
 			redraw(cx)
 		end
+		tern.chrome.refresh()
 	end)
 end
 
@@ -1674,31 +1676,37 @@ local function poll(cx: WindowCx)
 	tern.timer(AGENTS_MS, tick)
 end
 
+-- Opens the panel beside, or focuses it when it is open already; false when it would not open.
+local function open_panel(cx: WindowCx): boolean
+	local pane = canvas_pane(cx)
+	if pane then
+		cx.layout:focus(pane)
+	else
+		local opened, err = cx.canvas:open({
+			title = TITLE,
+			about = "Что ждёт тебя, твои агенты на всех машинах и дела, которые движутся. Сама панель в граф "
+				.. "не пишет: клик по агенту переводит в его вкладку, клик по делу показывает его журнал, "
+				.. "ответ на вопрос уходит агенту, которого панель откроет рядом.",
+			view = view(cx),
+			dock = dock(),
+			how = "beside",
+			focus = false,
+		})
+		if not opened then
+			cx:toast("error", "Панель Искрона не открылась", err)
+			return false
+		end
+	end
+	poll(cx)
+	return true
+end
+
 tern.command({
 	id = "open",
-	title = "Iskron: панель агентов и дел",
+	title = "Iskron: панель",
 	icon = "user",
 	run = function(cx)
-		local pane = canvas_pane(cx)
-		if pane then
-			cx.layout:focus(pane)
-		else
-			local opened, err = cx.canvas:open({
-				title = TITLE,
-				about = "Что ждёт тебя, твои агенты на всех машинах и дела, которые движутся. Сама панель в граф "
-					.. "не пишет: клик по агенту переводит в его вкладку, клик по делу показывает его журнал, "
-					.. "ответ на вопрос уходит агенту, которого панель откроет рядом.",
-				view = view(cx),
-				dock = dock(),
-				how = "beside",
-				focus = false,
-			})
-			if not opened then
-				cx:toast("error", "Панель Искрона не открылась", err)
-				return
-			end
-		end
-		poll(cx)
+		open_panel(cx)
 	end,
 })
 -- ⌘⇧I is Tern's inbox; three modifiers keep clear of the app's own chords, as the SDK examples do.
@@ -1827,6 +1835,14 @@ local function background_tick(_cx: WindowCx?)
 	end
 	tern.timer(IDLE_CASES_MS, background_tick)
 end
+-- The widget's card names the agents too; reading them costs no Iskron usage, so they stay fresh without the panel.
+local function background_agents(_cx: WindowCx?)
+	if not polling then
+		load_agents()
+		load_fleet()
+	end
+	tern.timer(FLEET_MS, background_agents)
+end
 local function start(cx: WindowCx?)
 	if cx and canvas_pane(cx) then
 		poll(cx)
@@ -1835,21 +1851,221 @@ local function start(cx: WindowCx?)
 		background = true
 		if not polling then
 			load_cases()
+			load_agents()
+			load_fleet()
 		end
 		tern.timer(IDLE_CASES_MS, background_tick)
+		tern.timer(FLEET_MS, background_agents)
 	end
 end
 tern.on("window_start", start)
 tern.timer(0, start)
 
--- Status bar: what waits for you; a click opens the panel.
-tern.chrome.status(function(_pane)
-	local text = "Искрон"
-	local tone = "muted"
-	local n = waiting_count()
-	if n > 0 then
-		text ..= " · ждёт тебя " .. tostring(n)
-		tone = "warn"
+-- The widget bar's Iskron widget: what waits for you; resting the pointer on it shows a card with what waits,
+-- the agents and the cases that move, each a button; a click opens the panel.
+local CARD_ROWS = 6
+-- The card is about 400 px wide: a row's label, text and button stay on one line within these many characters;
+-- a row without a button has room for more.
+local CARD_TEXT = 24
+local CARD_WIDE = 34
+
+-- At most `n` characters, cut on a character boundary; a card row takes 200 at most.
+local function clip(s: string, n: number): string
+	if (utf8.len(s) or 0) <= n then
+		return s
 	end
-	return { { text = text, icon = "user", tone = tone, command = "plugin.iskron.open" } }
+	return string.sub(s, 1, (utf8.offset(s, n) or #s + 1) - 1) .. "…"
+end
+
+local function graph_short(addr: string): string
+	return string.match(addr, "/(.+)$") or addr
+end
+
+-- The places of every machine's agents, as the panel's «Агенты» lists them: a cloud agent's loop folded into it,
+-- listening first, then this machine's.
+local function widget_agents(): { { name: string, role: string?, realm: string, live: boolean, session: Session? } }
+	local here: { [string]: Session } = {}
+	for _, s in sessions do
+		for _, p in s.places do
+			here[p.name] = s
+		end
+	end
+	local out = {}
+	if fleet then
+		local held: { [string]: boolean } = {}
+		for _, fp in fleet :: { FleetPlace } do
+			held[fp.realm .. "#" .. fp.karta .. " " .. fp.name] = true
+		end
+		for _, fp in fleet :: { FleetPlace } do
+			local base = string.match(fp.name, "^(.+)%.loop$")
+			if not (base and held[fp.realm .. "#" .. fp.karta .. " " .. base]) then
+				table.insert(out, { name = fp.name, role = fp.role, realm = fp.realm, live = fp.listening, session = here[fp.name] })
+			end
+		end
+	else
+		for _, s in sessions do
+			for _, p in s.places do
+				table.insert(out, { name = p.name, role = role_title(p), realm = p.realm, live = p.listening, session = s })
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.live ~= b.live then
+			return a.live
+		end
+		if (a.session ~= nil) ~= (b.session ~= nil) then
+			return a.session ~= nil
+		end
+		return a.name < b.name
+	end)
+	return out
+end
+
+local function widget_card(): { any }
+	local rows: { any } = {}
+	local waiting = waiting_count()
+	table.insert(rows, { heading = true, text = "Ждёт тебя", label = if realms then tostring(waiting) else nil })
+	if not realms then
+		table.insert(rows, { text = clip(cases_error or "Читаю графы…", 200), tone = if cases_error then "error" else "muted" })
+	elseif waiting == 0 then
+		table.insert(rows, { text = "Ничего не ждёт", tone = "muted" })
+	else
+		local shown = 0
+		for _, r in realms :: { Realm } do
+			for _, m in r.mine or {} do
+				if not m.orphan and shown < CARD_ROWS then
+					shown += 1
+					local title = case_title(r.addr, m.n) or m.what or "дело"
+					table.insert(rows, {
+						id = "case " .. r.addr .. " " .. tostring(m.n),
+						label = "№" .. tostring(m.n),
+						text = clip(title, CARD_TEXT),
+						tone = "warn",
+						actions = { { id = "open", label = "открыть" } },
+					})
+				end
+			end
+		end
+		if waiting > shown then
+			table.insert(rows, { text = "ещё " .. tostring(waiting - shown) .. " — в панели", tone = "muted" })
+		end
+	end
+
+	local agents = widget_agents()
+	local live = 0
+	for _, a in agents do
+		if a.live then
+			live += 1
+		end
+	end
+	table.insert(rows, { heading = true, text = "Агенты", label = if #agents > 0 then tostring(live) .. " из " .. tostring(#agents) else nil })
+	if #agents == 0 then
+		table.insert(rows, { text = if fleet or #sessions > 0 then "Агентов нет" else "Читаю места агентов…", tone = "muted" })
+	end
+	for i, a in agents do
+		if i > CARD_ROWS then
+			table.insert(rows, { text = "ещё " .. tostring(#agents - CARD_ROWS) .. " — в панели", tone = "muted" })
+			break
+		end
+		local name, hash = agent_name(a.name)
+		local row: { [string]: any } = {
+			label = (if a.live then "● " else "○ ") .. (if hash then name .. " ·" .. hash else name),
+			text = if a.session then clip(a.role or "", CARD_TEXT) else clip((a.role or "") .. " · " .. graph_short(a.realm), CARD_WIDE),
+			tone = if a.live then nil else "muted",
+		}
+		if a.session then
+			row.id = "agent " .. (a.session :: Session).id
+			row.actions = { { id = "go", label = "перейти" } }
+		end
+		table.insert(rows, row)
+	end
+
+	local moving: { { realm: string, c: Case } } = {}
+	for _, r in realms or {} do
+		for _, c in r.open or {} do
+			local days = days_since(c.at)
+			if not c.stale and (days == nil or days <= IDLE_DAYS) then
+				table.insert(moving, { realm = r.addr, c = c })
+			end
+		end
+	end
+	table.sort(moving, function(a, b)
+		return a.c.at > b.c.at
+	end)
+	if #moving > 0 then
+		table.insert(rows, { heading = true, text = "Дела", label = tostring(#moving) })
+		for i, item in moving do
+			if i > CARD_ROWS then
+				break
+			end
+			table.insert(rows, {
+				id = "case " .. item.realm .. " " .. tostring(item.c.n),
+				label = "№" .. tostring(item.c.n),
+				text = clip(item.c.title, CARD_TEXT),
+				actions = { { id = "open", label = "открыть" } },
+			})
+		end
+	end
+
+	table.insert(rows, {
+		id = "panel",
+		text = if cases_busy then "обновляю…" elseif cases_at then "графы прочитаны в " .. cases_at else TITLE,
+		tone = "muted",
+		actions = { { id = "panel", label = "панель" }, { id = "refresh", label = "обновить" } },
+	})
+	return rows
+end
+
+tern.chrome.widget("iskron", {
+	name = "Искрон",
+	description = "Что ждёт тебя, агенты на всех машинах и дела, которые движутся",
+	icon = "user",
+	render = function(_pane)
+		local n = waiting_count()
+		return {
+			text = if n > 0 then "ждёт тебя " .. tostring(n) else TITLE,
+			tone = if n > 0 then "warn" else nil,
+			command = "plugin.iskron.open",
+			card = widget_card(),
+		}
+	end,
+})
+
+tern.on("widget_action", function(ev: any, cx: WindowCx): boolean?
+	if ev.widget ~= "iskron" then
+		return false
+	end
+	local row: string = ev.row or ""
+	if row == "panel" and ev.act == "refresh" then
+		load_agents()
+		load_fleet()
+		load_cases()
+		tern.chrome.refresh()
+		return true
+	end
+	local sid = string.match(row, "^agent (.+)$")
+	if sid then
+		for _, s in sessions do
+			if s.id == sid then
+				local pane = pane_of(cx, s, {})
+				if pane and pcall(function()
+					cx.layout:focus(pane :: number)
+				end) then
+					return true
+				end
+			end
+		end
+		cx:toast("info", "Вкладка агента не найдена", "Агент стоит в графе, но его панель в Tern не нашлась")
+		return true
+	end
+	if not open_panel(cx) then
+		return true
+	end
+	local realm, n = string.match(row, "^case (%S+) (%d+)$")
+	if realm and n then
+		table.clear(stack)
+		open_case(realm, tonumber(n) :: number)
+		redraw(cx)
+	end
+	return true
 end)
