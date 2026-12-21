@@ -421,7 +421,7 @@ local function fleet_card(cx: WindowCx, fp: FleetPlace, here: Session?, place: P
 	end
 	table.insert(chips, ui.text(ui.span(table.concat(meta, " · "), "muted")))
 	table.insert(body, ui.row(chips))
-	local card = ui.card(head, body)
+	local card = with_role(ui.card(head, body), "iskron.agent")
 	return if pane then clickable(card, "a:" .. fp.holder .. fp.realm, "jump=" .. tostring(pane)) else card
 end
 
