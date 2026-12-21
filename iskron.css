@@ -1,0 +1,50 @@
+/* The panel's bottom bar and the edge where the list scrolls under it.
+   Tern's own rules sit in `@scope (.sf-region)`, which wins ties, so every selector here outranks them. */
+
+/* The list fades out above the bar instead of being cut, and its end clears the fade. */
+:is(.sf-main[data-role='iskron.view'], .sf-main:has(> [data-role='iskron.view'])) {
+	padding-bottom: 20px;
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+}
+
+/* The bar: its own strip under a hairline, on the pane's ground. */
+:is(.sf-dock[data-role='iskron.dock'], .sf-dock:has(> [data-role='iskron.dock'])) {
+	padding: 8px 12px 10px;
+	border-top: 1px solid var(--l1);
+	background: var(--bg-3);
+}
+
+.sf-row[data-role='iskron.dock.bar'] {
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.sf-row:is([data-role='iskron.dock.go'], [data-role='iskron.dock.act']) {
+	gap: 6px;
+}
+
+/* Buttons that look pressable: a flat control, not a tag. */
+.sf-row[data-role='iskron.dock.bar'] .sf-badge.sf-badge {
+	height: 26px;
+	padding: 0 12px;
+	border-radius: var(--r-ctl);
+	font: 500 12px/1 var(--sans);
+	color: var(--t2);
+	background: var(--fill-2);
+	box-shadow: none;
+	cursor: pointer;
+}
+
+.sf-row[data-role='iskron.dock.bar'] .sf-badge.sf-badge:hover {
+	color: var(--t1);
+	background: var(--fill-3);
+}
+
+.sf-row[data-role='iskron.dock.bar'] .sf-badge.sf-badge[data-tone='accent'] {
+	color: var(--accent-ink);
+	background: var(--accent-tint);
+}
+
+.sf-row[data-role='iskron.dock.bar'] .sf-badge.sf-badge[data-tone='accent']:hover {
+	background: var(--accent-tint-strong);
+}

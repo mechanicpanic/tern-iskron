@@ -116,6 +116,14 @@ local function button(label: string, act: string, tone: string): Node
 	return clickable(ui.badge(label, tone), "b:" .. act, act)
 end
 
+-- A role under the plugin's id, which iskron.css styles by.
+local function with_role(node: Node, role: string): Node
+	local p: { [string]: any } = node.p or {}
+	p.role = role
+	node.p = p
+	return node
+end
+
 -- Folded sections and graph cards, kept in kv so they stay folded across reloads and windows.
 -- In a canvas Tern's own `collapsible` head does nothing, and a clickable section swallows the
 -- clicks of the rows inside it, so the head's title is a link the plugin's link route claims.
@@ -1050,7 +1058,7 @@ local function questions_view(qs: Questions): Node
 	return ui.col(out)
 end
 
-local function view(cx: WindowCx): Node
+local function screen(cx: WindowCx): Node
 	local here = top()
 	if here and here.case then
 		return detail_view(here.case :: Detail)
@@ -1062,26 +1070,34 @@ local function view(cx: WindowCx): Node
 	return ui.col({ mine_view(), agents_view(cx), cases_view() })
 end
 
--- The bottom bar stays in sight however far the view is scrolled; it keeps only what you press, so it stays one line.
+local function view(cx: WindowCx): Node
+	return with_role(screen(cx), "iskron.view")
+end
+
+-- The bottom bar stays in sight however far the view is scrolled; it keeps only what you press, so it stays one line:
+-- where to go on the left, what to do with this screen on the right.
 local function dock(): Node
 	local here = top()
+	local go: { Node } = {}
+	local act: { Node } = {}
 	if not here then
-		return ui.row({
-			button("обновить", "refresh", "muted"),
-			button("граф…", "graphs", "muted"),
-			button("найти…", "search", "muted"),
-		})
+		table.insert(go, button("граф…", "graphs", "muted"))
+		table.insert(go, button("найти…", "search", "muted"))
+		table.insert(act, button("↻ обновить", "refresh", "muted"))
+	else
+		table.insert(go, button("← назад", "back", "accent"))
+		if #stack > 1 then
+			table.insert(go, button("⌂", "home", "muted"))
+		end
+		table.insert(go, button("найти…", "search", "muted"))
+		if here.case then
+			table.insert(act, button(if newest_first then "↑ новое сверху" else "↓ по порядку", "order", "muted"))
+		end
+		table.insert(act, button("↻ обновить", "reload", "muted"))
 	end
-	local bar: { Node } = { button("← назад", "back", "accent") }
-	if #stack > 1 then
-		table.insert(bar, button("⌂", "home", "muted"))
-	end
-	if here.case then
-		table.insert(bar, button(if newest_first then "↑ новое сверху" else "↓ по порядку", "order", "muted"))
-	end
-	table.insert(bar, button("найти…", "search", "muted"))
-	table.insert(bar, button("обновить", "reload", "muted"))
-	return ui.row(bar)
+	return with_role(ui.col({
+		with_role(ui.row({ with_role(ui.row(go), "iskron.dock.go"), with_role(ui.row(act), "iskron.dock.act") }), "iskron.dock.bar"),
+	}), "iskron.dock")
 end
 
 local function redraw(cx: WindowCx)
