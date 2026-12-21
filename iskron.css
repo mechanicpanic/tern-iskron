@@ -1,4 +1,4 @@
-/* The panel's bottom bar and the edge where the list scrolls under it.
+/* The panel's own styles: the bottom bar, the edge where the list scrolls under it, agent cards and node pages.
    Tern's own rules sit in `@scope (.sf-region)`, which wins ties, so every selector here outranks them. */
 
 /* The list fades out above the bar instead of being cut, and its end clears the fade. */
@@ -18,6 +18,40 @@
    (`align-self: flex-start`); the agent cards keep the list's full width like the rest. */
 .sf-card.sf-card[data-role='iskron.agent'] {
 	align-self: stretch;
+}
+
+/* A node page's lenses: a row of tabs that wraps, the one shown tinted. */
+.sf-row.sf-row[data-role='iskron.tabs'] {
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.sf-row[data-role='iskron.tabs'] .sf-badge.sf-badge {
+	height: 24px;
+	padding: 0 10px;
+	border-radius: var(--r-ctl);
+	font: 500 12px/1 var(--sans);
+	color: var(--t2);
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--l1);
+	cursor: pointer;
+}
+
+.sf-row[data-role='iskron.tabs'] .sf-badge.sf-badge:hover {
+	color: var(--t1);
+	background: var(--fill-2);
+}
+
+.sf-row[data-role='iskron.tabs'] .sf-badge.sf-badge[data-tone='accent'] {
+	color: var(--accent-ink);
+	background: var(--accent-tint);
+	box-shadow: none;
+}
+
+/* A node's description under its title, and the modes line: smaller, clear of the next row. */
+.sf-text.sf-text[data-role='iskron.desc'] {
+	font-size: 12px;
+	padding-bottom: 4px;
 }
 
 .sf-row[data-role='iskron.dock.bar'] {

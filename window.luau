@@ -43,12 +43,19 @@ type CaseView = {
 type Detail = {
 	realm: string, n: number, title: string, ledger: string?, said: string?, view: CaseView?, error: string?,
 }
--- One line of a node or graph reading as iskron.mjs shapes it: indent level, a section head, plain text with
--- #N and №N the panel links, or the node's body as markdown.
-type Line = { d: number?, h: boolean?, t: string?, md: string? }
--- A node read through one lens (n set), or a graph's overview (n nil).
+-- A line naming one node, as iskron.mjs dresses it: what that node is to this one (`pre`, "часть →"), a mark
+-- (○ open, ✓ settled), its title and kind in words, then whom it calls (`to`), its description or the rest.
+type NodeRef = {
+	n: number, title: string, label: string?, pre: string?, mark: string?, to: string?, desc: string?, extra: string?,
+}
+-- One line of a node or graph reading: a section head, a sub-head inside it, a node, plain text with #N and №N
+-- the panel links, or the node's body as markdown; `d` is the indent under its section.
+type Line = { d: number?, sec: boolean?, sub: boolean?, t: string?, note: string?, ref: NodeRef?, md: string? }
+-- A node read through one lens (n set), or a graph's overview (n nil); state, modes and how it is manifested lead
+-- the node's own reading.
 type Page = {
-	realm: string, n: number?, lens: string, title: string?, kind: string?, lines: { Line }?, error: string?,
+	realm: string, n: number?, lens: string, title: string?, kind: string?, state: string?, modes: string?,
+	shown: string?, lines: { Line }?, error: string?,
 }
 -- A node a question points at: what it is about (vimarsha_of) or what answers it (addressed_by).
 type Ref = { n: number, title: string }
@@ -152,7 +159,6 @@ end
 local NODE_URL = "iskron-panel://node/"
 local CASE_URL = "iskron-panel://case/"
 local GRAPH_URL = "iskron-panel://graph/"
-local LENS_URL = "iskron-panel://lens/"
 
 local function top(): Screen?
 	return stack[#stack]
@@ -898,57 +904,191 @@ local LENSES: { { string } } = {
 }
 local INDENT = "\u{A0}\u{A0}\u{A0}"
 
--- A node through one lens, or a graph's overview: a head card (lenses as links, so the row wraps), then the
--- reading line by line with its #N and №N as links; the node's own text as markdown.
+-- What a node's state asks of anyone: still sought or guarded wants attention, settled is done.
+local function state_tone(state: string): string
+	if string.find(state, "ищем") or string.find(state, "стереж") then
+		return "warning"
+	elseif string.find(state, "разреш") or string.find(state, "отпущ") then
+		return "success"
+	end
+	return "accent"
+end
+
+-- A node named in a reading: its title as a link with its number quiet beside it, what it is to this node in
+-- front, its kind and whom it calls after; its description under it in smaller type.
+local function ref_lines(r: NodeRef, realm: string, d: number): { Node }
+	local pad = if d > 0 then ui.span(string.rep(INDENT, d)) else nil
+	local spans: { any } = {}
+	if pad then
+		table.insert(spans, pad)
+	end
+	if r.mark then
+		table.insert(spans, ui.span((r.mark :: string) .. " ", if r.mark == "✓" then "success" else "muted"))
+	end
+	if r.pre then
+		table.insert(spans, ui.span((r.pre :: string) .. "  ", "muted"))
+	end
+	table.insert(spans, ui.link(r.title, NODE_URL .. realm .. "/" .. tostring(r.n)))
+	table.insert(spans, ui.span(" #" .. tostring(r.n), "muted num"))
+	if r.label then
+		table.insert(spans, ui.span("  · " .. (r.label :: string), "muted"))
+	end
+	if r.to then
+		table.insert(spans, ui.span("  → ", "muted"))
+		for _, s in linked(r.to :: string, realm, "muted") do
+			table.insert(spans, s)
+		end
+	end
+	if r.extra then
+		table.insert(spans, ui.span("  ", "muted"))
+		for _, s in linked(r.extra :: string, realm, "muted") do
+			table.insert(spans, s)
+		end
+	end
+	local out = { ui.text(spans) }
+	if r.desc then
+		local desc = linked(r.desc :: string, realm, "muted")
+		if pad then
+			table.insert(desc, 1, ui.span(string.rep(INDENT, d)))
+		end
+		table.insert(out, with_role(ui.text(desc), "iskron.desc"))
+	end
+	return out
+end
+
+-- A section's lines: nodes and text in runs, each sub-head opening a new run, the body as markdown.
+local function section_body(lines: { Line }, realm: string): { Node }
+	local body: { Node } = {}
+	local run: { Node } = {}
+	local function flush()
+		if #run > 0 then
+			table.insert(body, ui.lines(run))
+			run = {}
+		end
+	end
+	for _, l in lines do
+		local d = l.d or 0
+		if l.md then
+			flush()
+			table.insert(body, ui.md(l.md :: string))
+		elseif l.sub then
+			flush()
+			local spans: { any } = {}
+			if d > 0 then
+				table.insert(spans, ui.span(string.rep(INDENT, d)))
+			end
+			table.insert(spans, ui.span(l.t or "", "strong"))
+			if l.note then
+				table.insert(spans, ui.span("  " .. (l.note :: string), "muted num"))
+			end
+			table.insert(run, ui.text(spans))
+		elseif l.ref then
+			for _, node in ref_lines(l.ref :: NodeRef, realm, d) do
+				table.insert(run, node)
+			end
+		elseif (l.t or "") == "" then
+			flush()
+		else
+			local t = l.t :: string
+			-- "+4 ниже верхнего уровня", "… ещё 11 этого типа", "(нет — шаги не смоделированы)": remarks, not content.
+			local quiet = string.match(t, "^[+…(]") ~= nil
+			local spans = linked(t, realm, if quiet then "muted" else nil)
+			if d > 0 then
+				table.insert(spans, 1, ui.span(string.rep(INDENT, d)))
+			end
+			table.insert(run, ui.text(spans))
+		end
+	end
+	flush()
+	return body
+end
+
+-- A node through one lens, or a graph's overview: a head card with the node's kind and state as chips and the
+-- lenses as tabs, then each section of the reading as its own card. On the card lens the node's own text leads.
 local function page_view(p: Page): Node
 	local head: { any } = {}
 	if p.n then
-		table.insert(head, ui.span("#" .. tostring(p.n) .. "  ", "accent"))
+		table.insert(head, ui.span("#" .. tostring(p.n) .. "  ", "accent num"))
 	end
 	table.insert(head, ui.span(p.title or (if p.n then "узел" else "граф"), "strong"))
+	local chips: { Node } = {}
 	if p.kind then
-		table.insert(head, ui.span("  " .. (p.kind :: string), "muted"))
+		table.insert(chips, ui.badge(p.kind :: string, "accent"))
 	end
-	table.insert(head, ui.span("  " .. p.realm, "muted"))
-	local children: { Node } = {}
+	if p.state then
+		table.insert(chips, ui.badge(p.state :: string, state_tone(p.state :: string)))
+	end
+	if p.shown then
+		table.insert(chips, ui.badge(p.shown :: string, "muted"))
+	end
+	table.insert(chips, ui.text(ui.span(p.realm, "muted")))
+	local children: { Node } = { ui.row(chips) }
+	if p.modes then
+		table.insert(children, with_role(ui.text(ui.span("модусы: " .. (p.modes :: string), "muted")), "iskron.desc"))
+	end
 	if p.n then
-		local tabs: { any } = {}
-		for k, l in LENSES do
-			if k > 1 then
-				table.insert(tabs, ui.span("  ·  ", "muted"))
-			end
-			table.insert(tabs, if l[1] == p.lens then ui.span(l[2], "strong accent") else ui.link(l[2], LENS_URL .. l[1], "muted"))
+		local tabs: { Node } = {}
+		for _, l in LENSES do
+			table.insert(tabs, button(l[2], "lens=" .. l[1], if l[1] == p.lens then "accent" else "muted"))
 		end
-		table.insert(children, ui.text(tabs))
+		table.insert(children, with_role(ui.row(tabs), "iskron.tabs"))
 	end
 	local out: { Node } = { ui.card(head, children) }
 	if p.error then
 		table.insert(out, ui.text(ui.span(p.error :: string, "warning")))
+		return ui.col(out)
 	elseif not p.lines then
 		table.insert(out, ui.text(ui.span("Читаю…", "muted")))
-	else
-		local run: { Node } = {}
-		local function flush()
-			if #run > 0 then
-				table.insert(out, ui.lines(run))
-				run = {}
+		return ui.col(out)
+	end
+	local lines = p.lines :: { Line }
+	if #lines == 0 then
+		table.insert(out, ui.text(ui.span("Эта линза здесь ничего не показывает.", "muted")))
+		return ui.col(out)
+	end
+	-- Lines before the first section stand bare; each section becomes a card.
+	local cards: { Node } = {}
+	local lead: Node? = nil
+	local sec: Line? = nil
+	local under: { Line } = {}
+	local function close()
+		if sec then
+			local s = sec :: Line
+			local shead: { any } = { ui.span(s.t or "", "strong") }
+			if s.note then
+				table.insert(shead, ui.span("  " .. (s.note :: string), "muted num"))
 			end
-		end
-		for _, l in p.lines :: { Line } do
-			if l.md then
-				flush()
-				table.insert(out, ui.md(l.md :: string))
-			elseif (l.t or "") == "" then
-				table.insert(run, ui.text(""))
+			local card = ui.card(shead, section_body(under, p.realm))
+			local has_md = false
+			for _, l in under do
+				has_md = has_md or l.md ~= nil
+			end
+			if has_md and p.lens == "card" and not lead then
+				lead = card
 			else
-				local spans = linked(l.t :: string, p.realm, if l.h then "strong" else nil)
-				if (l.d or 0) > 0 then
-					table.insert(spans, 1, ui.span(string.rep(INDENT, l.d :: number)))
-				end
-				table.insert(run, ui.text(spans))
+				table.insert(cards, card)
+			end
+		else
+			for _, node in section_body(under, p.realm) do
+				table.insert(out, node)
 			end
 		end
-		flush()
+		under = {}
+	end
+	for _, l in lines do
+		if l.sec then
+			close()
+			sec = l
+		else
+			table.insert(under, l)
+		end
+	end
+	close()
+	if lead then
+		table.insert(out, lead :: Node)
+	end
+	for _, card in cards do
+		table.insert(out, card)
 	end
 	return ui.col(out)
 end
@@ -1215,6 +1355,7 @@ end
 local function open_page(realm: string, n: number?, lens: string, keep: Page?)
 	local p: Page = {
 		realm = realm, n = n, lens = lens, title = keep and keep.title, kind = keep and keep.kind,
+		state = keep and keep.state, modes = keep and keep.modes, shown = keep and keep.shown,
 		lines = if keep and keep.lens == lens then keep.lines else nil,
 	}
 	local screen: Screen = { page = p }
@@ -1229,6 +1370,9 @@ local function open_page(realm: string, n: number?, lens: string, keep: Page?)
 			p.lines = value.lines or {}
 			p.title = value.title or p.title
 			p.kind = value.kind or p.kind
+			p.state = value.state or p.state
+			p.modes = value.modes or p.modes
+			p.shown = value.shown or p.shown
 			p.error = nil
 		else
 			p.error = tostring(err)
@@ -1480,7 +1624,7 @@ tern.command({
 -- ⌘⇧I is Tern's inbox; three modifiers keep clear of the app's own chords, as the SDK examples do.
 tern.bind(if tern.runtime.os == "macos" then "cmd+alt+shift+i" else "ctrl+alt+shift+i", "plugin.iskron.open")
 
--- Links the panel draws: fold heads, nodes (#N), cases (№N), graph overviews and a node's lenses.
+-- Links the panel draws: fold heads, nodes (#N), cases (№N) and graph overviews.
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local url = link.url
 	local id = string.match(url, "^iskron%-panel://fold/(.+)$")
@@ -1506,16 +1650,6 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if realm then
 		open_page(realm, nil, "overview")
 		redraw(cx)
-		return { handled = true }
-	end
-	local lens = string.match(url, "^iskron%-panel://lens/(%a+)$")
-	if lens then
-		local here = top()
-		if here and here.page then
-			local p = here.page :: Page
-			open_page(p.realm, p.n, lens, p)
-			redraw(cx)
-		end
 		return { handled = true }
 	end
 	return nil
@@ -1550,6 +1684,13 @@ tern.on("canvas_action", function(ev: CanvasAction, cx: WindowCx): boolean?
 		local realm, n, lens = string.match(value, "^(%S+) (%d+) (%a+)$")
 		if realm and n and lens then
 			open_page(realm, tonumber(n), lens)
+			redraw(cx)
+		end
+	elseif act == "lens" and value then
+		local here = top()
+		if here and here.page then
+			local p = here.page :: Page
+			open_page(p.realm, p.n, value, p)
 			redraw(cx)
 		end
 	elseif act == "questions" and value then

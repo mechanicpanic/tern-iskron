@@ -454,6 +454,7 @@ function linkNodes(text, realm) {
 }
 
 function shape(text, realm) {
+	// Lines of `{d, h?, t}` or `{md}`; `dress` reads them into a page.
 	const lines = [];
 	const src = text.split("\n");
 	for (let i = 0; i < src.length; i++) {
@@ -500,16 +501,144 @@ const LENSES = {
 	net: (n) => ["iskron_orient", { focus: `#${n}`, lens: "topology", depth: 1, arrow_types: "all" }],
 };
 
+// A shaped reading dressed for the page: sections (the outermost heads) with their depth taken off what is under
+// them, sub-heads inside, and every line that names one node — "→ anga: 📡 Медиадиета (#216) [v1] — сбор…",
+// "○ 🐦 X: … (#52) An/Ag/Ch → #3 👤 …", "🧪 Foresenta (#1, holon, Pt/Va/Ad, v1) — Рамка…" — split into what it is to
+// this node, its title, its kind in words and the rest. Lines naming two nodes stay text.
+const ARROW_RU = {
+	anga: "часть", upadhi: "применяет", ahara: "требует", utpatti: "даёт", actor: "делает", posed_to: "кому",
+	vimarsha_of: "о чём", arose_from: "возник из", steward: "опекает", addressed_by: "ответ", supersedes: "вместо",
+};
+const KIND_RU = {
+	kriya: "действие", phenomenon: "феномен", karta: "роль", holon: "граница", bianhua: "превращение", vimarsha: "вопрос",
+};
+const REF = /^(.*?)\(#(\d+)(?:, ([^)]*))?\)(?: \[v\d+\])?(.*)$/u;
+const PRE = /^([○✓⛔]\s+)?(?:([→←])\s+)?(?:([a-z_]+|прежде)(?: \(входящие\))?(?::| →)\s+)?/u;
+const MODES = /^ [A-Z][a-z]\/[A-Z][a-z]\/[A-Z][a-z]\b/;
+const ARROW_HEAD = /^(?:([→←]) )?([a-z_]+)(?: \(входящие\))?:\s*(.*)$/;
+const GENRE_HEAD = /^\[(?:[\w-]+ · )?(.+?)\](?: \((\d+)\))?$/u;
+
+function kindLabel(kind) {
+	if (!kind) return null;
+	const dot = kind.indexOf(" · ");
+	return dot >= 0 ? kind.slice(dot + 3) : KIND_RU[kind.split(/[\s/]/)[0]] ?? kind;
+}
+
+function arrowLabel(dir, name) {
+	const ru = ARROW_RU[name] ?? name;
+	return dir === "←" ? `← ${ru}` : `${ru} →`;
+}
+
+function refOf(t) {
+	if (t.includes("«")) return null;
+	const m = REF.exec(t);
+	// A second node before any " — " makes the line a sentence about two ("действие X (#49) применяет Y (#41)").
+	if (!m || (m[4].includes("(#") && !/^(?: [A-Z][a-z]\/\S+)?(?: · стрелки \d+→ \d+←)? — /.test(m[4]))) return null;
+	const p = PRE.exec(m[1]);
+	const title = m[1].slice(p[0].length).trim();
+	if (!title) return null;
+	const ref = { n: Number(m[2]), title };
+	const label = kindLabel(m[3]?.split(", ")[0]);
+	if (label) ref.label = label;
+	if (p[1]) ref.mark = p[1].trim();
+	if (p[3]) ref.pre = arrowLabel(p[2], p[3]);
+	else if (p[2]) ref.pre = p[2];
+	const rest = m[4].replace(MODES, "").replace(/^ · стрелки \d+→ \d+←/, "");
+	if (rest.startsWith(" — ")) ref.desc = rest.slice(3);
+	else if (rest.startsWith(" → ")) ref.to = rest.slice(3);
+	else if (rest.trim()) ref.extra = rest.trim().replace(/^·\s*/, "");
+	return ref;
+}
+
+// "ПРЕВРАЩЕНИЯ 变化 (идёт, держим 5 · …):" → "Превращения 变化" and its note; a gloss in another script is dropped.
+function headOf(t) {
+	let s = t.replace(/:\s*$/, "");
+	const notes = [];
+	const count = /\s*\((\d+)\)$/.exec(s);
+	if (count) {
+		notes.push(count[1]);
+		s = s.slice(0, count.index);
+	}
+	const paren = /^(.*?) \((.*)\)(?::\s*(.*))?$/.exec(s);
+	if (paren) {
+		s = paren[1];
+		if (!/[\u0900-\u097F]/.test(paren[2])) notes.unshift(paren[2]);
+		if (paren[3]) notes.push(paren[3]);
+	} else {
+		const colon = s.indexOf(": ");
+		if (colon > 0) {
+			notes.push(s.slice(colon + 2));
+			s = s.slice(0, colon);
+		}
+	}
+	s = s.replace(HEAD, (w) => w[0] + w.slice(1).toLowerCase());
+	const head = { t: s.trim() };
+	if (notes.length) head.note = notes.join(" · ");
+	return head;
+}
+
+function subOf(t) {
+	const genre = GENRE_HEAD.exec(t);
+	if (genre) return genre[2] ? { t: genre[1], note: genre[2] } : { t: genre[1] };
+	const arrow = ARROW_HEAD.exec(t);
+	if (arrow && ARROW_RU[arrow[2]]) return arrow[3] ? { t: arrowLabel(arrow[1], arrow[2]), note: arrow[3] } : { t: arrowLabel(arrow[1], arrow[2]) };
+	return headOf(t);
+}
+
+// The node's own state lines lead a reading; they go to the page's head, and the line naming the node itself goes.
+function dress(lines, self) {
+	const meta = {};
+	const out = [];
+	const heads = lines.filter((l) => l.h || (l.t?.endsWith(":") && !refOf(l.t)));
+	const top = heads.length ? Math.min(...heads.map((l) => l.d)) : 0;
+	let base = null;
+	for (const l of lines) {
+		if (l.md !== undefined) {
+			out.push(l);
+			continue;
+		}
+		const t = l.t;
+		const ref = t ? refOf(t) : null;
+		if (base === null) {
+			const m = /^(Модусы: |состояние — |Проявлен как: |Носитель: )(.*)$/.exec(t);
+			if (m) {
+				const key = { "Модусы: ": "modes", "состояние — ": "state", "Проявлен как: ": "shown" }[m[1]];
+				if (key) meta[key] = m[2];
+				continue;
+			}
+			if (self && ref?.n === self) {
+				meta.title ??= ref.title.replace(/^Окрестность: /, "");
+				continue;
+			}
+		}
+		const isHead = !ref && t && (l.h || t.endsWith(":"));
+		if (isHead && l.d === top) {
+			base = l.d + 1;
+			out.push({ sec: true, ...headOf(t) });
+			continue;
+		}
+		const d = Math.max(0, (l.d ?? 0) - (base ?? top));
+		if (isHead || (!ref && t && GENRE_HEAD.test(t))) out.push({ d, sub: true, ...subOf(t) });
+		else if (ref) out.push({ d, ref });
+		else out.push({ d, t });
+	}
+	while (out[0]?.t === "") out.shift();
+	return { meta, lines: out };
+}
+
 async function node(realm, n, lens) {
 	if (!/^\d+$/.test(n) || !LENSES[lens]) return done({ ok: false, error: `usage: node REALM N ${Object.keys(LENSES).join("|")}` });
 	await withBridge(async (c) => {
 		const [tool, args] = LENSES[lens](n);
 		const lines = shape(await c.call(tool, { realm, ...args }), realm);
 		// The card's first line names the node: "🤖 Стюард репо uk (#4, karta 能, v9)".
-		const head = lens === "card" ? /^(.*?) \(#\d+, ([^\s,)]+)/.exec(lines[0]?.t ?? "") : null;
+		const head = lens === "card" ? /^(.*?) \(#\d+, ([^,)]+)/.exec(lines[0]?.t ?? "") : null;
 		if (head) lines.shift();
-		while (lines[0]?.t === "") lines.shift();
-		return { title: head?.[1] ?? null, kind: head?.[2] ?? null, lines };
+		const { meta, lines: dressed } = dress(lines, Number(n));
+		return {
+			title: head?.[1] ?? meta.title ?? null, kind: kindLabel(head?.[2]), state: meta.state ?? null,
+			modes: meta.modes ?? null, shown: meta.shown ?? null, lines: dressed,
+		};
 	});
 }
 
@@ -518,8 +647,7 @@ async function graph(realm) {
 		const lines = shape(await c.call("iskron_orient", { realm, include_schema: false }), realm);
 		const head = /^ГРАФ: (.*?) \[/.exec(lines[0]?.t ?? "");
 		if (head) lines.shift();
-		while (lines[0]?.t === "") lines.shift();
-		return { title: head?.[1] ?? null, kind: "граф", lines };
+		return { title: head?.[1] ?? null, kind: "граф", lines: dress(lines, null).lines };
 	});
 }
 
