@@ -10,9 +10,9 @@ type Place = {
 	name: string, realm: string, karta: string?, primary: boolean, listening: boolean,
 	satellite: boolean, last: string?, pending: number?, orchestra: boolean?, key: string?,
 }
--- `chain`: the pids above the session's bridge process, which pass through its agent pane's pid.
+-- `pane`: the id of the Tern pane its harness runs in (its TERN_PANE), nil outside Tern.
 type Session = {
-	id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place }, chain: { number }?,
+	id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place }, pane: number?,
 }
 -- `stale`: nobody leads the case or nobody sits in it, so nothing in it moves.
 type Case = { n: number, title: string, state: string, at: string, rest: string?, stale: boolean?, lead: string? }
@@ -89,18 +89,9 @@ local CASES_MS = 600000
 local IDLE_CASES_MS = 1800000
 local HELPER = tern.plugin.dir .. "/iskron.mjs"
 local HOME = tern.getenv("HOME") or ""
-
--- Tern's GUI environment may lack the shell PATH, so node is looked up where installers put it.
-local NODE = "node"
-for _, candidate in { "/opt/homebrew/bin/node", "/usr/local/bin/node", HOME .. "/.local/bin/node", "/usr/bin/node" } do
-	if tern.fs.exists(candidate) then
-		NODE = candidate
-		break
-	end
-end
+local NODE = require("./nodepath")
 
 local alarm = require("./alarm")
-alarm.init(NODE)
 
 local sessions: { Session } = {}
 local agents_error: string? = nil
@@ -314,18 +305,27 @@ local function mentions(text: string?, words: { string }): boolean
 	return false
 end
 
--- The Tern pane running this session's harness: an agent block or a terminal in the same directory whose command
--- names the harness. The bridge reports no pane, so two such panes in one directory are told apart only by order;
--- `taken` keeps one pane from being claimed by two sessions in the same render.
+-- The Tern pane running this session's harness: the one whose id its processes carry, else an agent block or a
+-- terminal in the same directory whose command names the harness, told apart only by order; `taken` keeps one pane
+-- from being claimed by two sessions in the same render.
 local function pane_of(cx: WindowCx, s: Session, taken: { [number]: boolean }): number?
-	local exact = alarm.pane_for(cx, s)
-	if exact and not taken[exact] then
-		return exact
-	end
-	local words = words_of(s.harness)
 	local ok, list = pcall(function()
 		return cx.agents:list()
 	end)
+	local exact = s.pane
+	if exact and not taken[exact] then
+		for _, a in if ok then list else {} do
+			if a.pane == exact and a.state ~= "exited" then
+				return exact
+			end
+		end
+		for _, p in cx.session:panes() do
+			if p.pane == exact then
+				return exact
+			end
+		end
+	end
+	local words = words_of(s.harness)
 	if ok then
 		for _, a in list do
 			if not taken[a.pane] and a.cwd == s.cwd and a.state ~= "exited" and mentions(a.command, words) then
@@ -1370,9 +1370,6 @@ local function load_agents()
 		if value then
 			sessions = value.sessions or {}
 			agents_error = nil
-			if cx then
-				alarm.sync(cx, sessions)
-			end
 		else
 			agents_error = "Мост: " .. tostring(err)
 		end
@@ -1857,28 +1854,15 @@ local function background_agents(_cx: WindowCx?)
 	end
 	tern.timer(FLEET_MS, background_agents)
 end
--- The alarm hands kept frames to idle agents every 5 s and reads the sessions every 15 s; with the panel open they
--- are read every 5 s anyway.
+-- Every 5 s the alarm asks each attached host's half what frames it keeps and hands them to idle agents.
 local ALARM_MS = 5000
-local ALARM_READ_MS = 15000
-local alarm_since = 0
 local function alarm_tick(cx: WindowCx?)
 	if cx then
-		alarm.deliver(cx)
-	end
-	alarm_since += ALARM_MS
-	if alarm_since >= ALARM_READ_MS then
-		alarm_since = 0
-		if not polling and not alarm.summary().off then
-			load_agents()
-		end
+		alarm.poll(cx)
 	end
 	tern.timer(ALARM_MS, alarm_tick)
 end
 local function start(cx: WindowCx?)
-	if cx then
-		alarm.sweep(cx)
-	end
 	if cx and canvas_pane(cx) then
 		poll(cx)
 	end
@@ -1896,12 +1880,6 @@ local function start(cx: WindowCx?)
 end
 tern.on("window_start", start)
 tern.timer(0, start)
-tern.on("unload", function(_cx: WindowCx?)
-	alarm.unload()
-end)
-tern.on("process_exit", function(ev: any, _cx: WindowCx?)
-	alarm.process_exit(ev)
-end)
 
 tern.command({
 	id = "alarm",
@@ -1909,7 +1887,7 @@ tern.command({
 	icon = "user",
 	run = function(cx)
 		local off = not alarm.summary().off
-		alarm.set_off(off, cx, sessions)
+		alarm.set_off(off, cx)
 		cx:toast("info", if off then "Будильник Искрона выключен" else "Будильник Искрона включён",
 			if off then "Агентов в Tern кадры больше не будят" else "Кадр месту агента в Tern будит его, когда он свободен")
 	end,
@@ -2037,6 +2015,7 @@ local function widget_card(): { any }
 	local a = alarm.summary()
 	local alarm_text = if a.off then "выключен"
 		elseif a.kept > 0 then "ждут кадры: " .. tostring(a.kept)
+		elseif a.seats == 0 and #a.missing > 0 then "нет плагина: " .. table.concat(a.missing, ", ")
 		elseif a.seats == 0 then "мест в Tern нет"
 		elseif a.woke then "будил " .. a.woke
 		else "слушает " .. tostring(a.listening) .. " из " .. tostring(a.seats)
@@ -2105,7 +2084,7 @@ tern.on("widget_action", function(ev: any, cx: WindowCx): boolean?
 	end
 	local row: string = ev.row or ""
 	if row == "alarm" then
-		alarm.set_off(not alarm.summary().off, cx, sessions)
+		alarm.set_off(not alarm.summary().off, cx)
 		return true
 	end
 	if row == "panel" and ev.act == "refresh" then

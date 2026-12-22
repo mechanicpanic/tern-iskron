@@ -4,5 +4,6 @@ name = "Iskron"
 version = "0.1.0"
 description = "Iskron in Tern: the bridge's live agents of every harness and the open cases of every graph, read-only."
 icon = "user"
+host = "host.luau"
 window = "window.luau"
 styles = ["iskron.css"]

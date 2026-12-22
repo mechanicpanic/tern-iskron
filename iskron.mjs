@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Data for the Tern Iskron panel, read through the machine's iskron-bridge.
-//   node iskron.mjs agents             live bridge sessions (local daemon, no network), each with the process chain
-//                                      above its bridge and each place's watchdog key, for the alarm
+//   node iskron.mjs agents             live bridge sessions (local daemon, no network), each with the Tern pane its
+//                                      harness runs in and each place's watchdog key, for the alarm
 //   node iskron.mjs cases              open and abandoned cases of every graph (iskron_case at), and what waits
 //                                      for the human: the addressed items on each seat he holds (iskron_orient board)
 //   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept),
@@ -12,6 +12,7 @@
 //   node iskron.mjs questions REALM KARTA  the questions that call a role (vimarshas posed to it, not released)
 // Prints one JSON object on stdout: {ok: true, ...} or {ok: false, error}.
 import { execFile, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -34,7 +35,7 @@ function watchKey(name, karta, realm) {
 }
 
 // Parent of every process, read once: the bridge names no pane, but its thin process runs under the harness, which
-// runs under the shell (or `tern acp`) whose pid Tern reports for the agent's pane.
+// runs in a Tern pane.
 function parents(cb) {
 	execFile("ps", ["-A", "-o", "pid=,ppid="], { timeout: 10_000, maxBuffer: 16 << 20 }, (err, stdout) => {
 		const up = new Map();
@@ -54,6 +55,46 @@ function chainOf(up, pid) {
 	return chain;
 }
 
+// TERN_PANE of each pid that has it. Tern gives every program it starts in a pane that pane's id this way, and the
+// processes below inherit it. Linux: /proc; macOS: `ps -E`, which shows the environment of the user's own processes.
+function envPanes(pids, cb) {
+	const found = new Map();
+	if (pids.length === 0) return cb(found);
+	if (process.platform === "linux") {
+		for (const pid of pids) {
+			try {
+				const m = /(?:^|\0)TERN_PANE=(\d+)(?:\0|$)/u.exec(readFileSync(`/proc/${pid}/environ`, "latin1"));
+				if (m) found.set(pid, Number(m[1]));
+			} catch {}
+		}
+		return cb(found);
+	}
+	// ps exits 1 when one of the pids is gone; the others' lines are still printed.
+	execFile("ps", ["-wwE", "-o", "pid=,command=", "-p", pids.join(",")], { timeout: 10_000, maxBuffer: 64 << 20 }, (_err, stdout) => {
+		for (const line of String(stdout ?? "").split("\n")) {
+			const m = /^\s*(\d+)\s.*\sTERN_PANE=(\d+)(?:\s|$)/u.exec(line);
+			if (m) found.set(Number(m[1]), Number(m[2]));
+		}
+		cb(found);
+	});
+}
+
+// The Tern pane of each session's harness, by thin pid: the TERN_PANE of the bridge's thin process, else of its
+// nearest parent that has one (a harness may start its MCP servers with a trimmed environment); null outside Tern.
+function panesOf(status, cb) {
+	parents((up) => {
+		const chains = new Map();
+		for (const s of status.sessions ?? []) {
+			if (typeof s.thin_pid === "number") chains.set(s.thin_pid, [s.thin_pid, ...chainOf(up, s.thin_pid)]);
+		}
+		envPanes([...new Set([...chains.values()].flat())], (byPid) => {
+			const panes = new Map();
+			for (const [thin, chain] of chains) panes.set(thin, chain.map((p) => byPid.get(p)).find((p) => p !== undefined) ?? null);
+			cb(panes);
+		});
+	});
+}
+
 function agents() {
 	execFile(process.execPath, [BRIDGE, "status", "--json"], { timeout: 15_000, maxBuffer: 16 << 20 }, (err, stdout) => {
 		if (err) return done({ ok: false, error: `bridge status: ${err.message}` });
@@ -63,11 +104,11 @@ function agents() {
 		} catch {
 			return done({ ok: false, error: "bridge status: not JSON" });
 		}
-		parents((up) => report(status, up));
+		panesOf(status, (panes) => report(status, panes));
 	});
 }
 
-function report(status, up) {
+function report(status, panes) {
 	const sessions = (status.sessions ?? [])
 		.filter((s) => s.harness !== CLIENT)
 		.map((s) => ({
@@ -76,7 +117,7 @@ function report(status, up) {
 			cwd: s.cwd ?? "",
 			attached: !!s.attached,
 			build: s.build ?? "",
-			chain: typeof s.thin_pid === "number" ? chainOf(up, s.thin_pid) : [],
+			pane: panes.get(s.thin_pid) ?? null,
 			places: (s.places ?? []).map((p) => ({
 				name: p.name,
 				realm: p.realm,
