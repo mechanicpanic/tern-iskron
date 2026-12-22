@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Data for the Tern Iskron panel, read through the machine's iskron-bridge.
-//   node iskron.mjs agents             live bridge sessions (local daemon, no network)
+//   node iskron.mjs agents             live bridge sessions (local daemon, no network), each with the process chain
+//                                      above its bridge and each place's watchdog key, for the alarm
 //   node iskron.mjs cases              open and abandoned cases of every graph (iskron_case at), and what waits
 //                                      for the human: the addressed items on each seat he holds (iskron_orient board)
 //   node iskron.mjs read REALM ROOM    one case: its ledger (read) and what was said (history, cursor kept),
@@ -26,6 +27,33 @@ function done(value) {
 	process.stdout.write(JSON.stringify(value), () => process.exit(0));
 }
 
+// The key `watchdog-exit` takes for a place: "<name>--<karta>--<realm with @ and / as _>", as the BB plugin builds it.
+function watchKey(name, karta, realm) {
+	const key = `${String(name).trim()}--${String(karta).trim().replace(/^#/u, "")}--${String(realm).trim().replace(/^@/u, "_").replace(/\//gu, "_")}`;
+	return /^[A-Za-z0-9._:@/-]+--[0-9]+--[A-Za-z0-9._-]+$/u.test(key) && !key.includes("..") ? key : null;
+}
+
+// Parent of every process, read once: the bridge names no pane, but its thin process runs under the harness, which
+// runs under the shell (or `tern acp`) whose pid Tern reports for the agent's pane.
+function parents(cb) {
+	execFile("ps", ["-A", "-o", "pid=,ppid="], { timeout: 10_000, maxBuffer: 16 << 20 }, (err, stdout) => {
+		const up = new Map();
+		if (!err) {
+			for (const line of stdout.split("\n")) {
+				const [pid, ppid] = line.trim().split(/\s+/u).map(Number);
+				if (pid > 0 && ppid >= 0) up.set(pid, ppid);
+			}
+		}
+		cb(up);
+	});
+}
+
+function chainOf(up, pid) {
+	const chain = [];
+	for (let p = up.get(pid); p && p > 1 && chain.length < 16; p = up.get(p)) chain.push(p);
+	return chain;
+}
+
 function agents() {
 	execFile(process.execPath, [BRIDGE, "status", "--json"], { timeout: 15_000, maxBuffer: 16 << 20 }, (err, stdout) => {
 		if (err) return done({ ok: false, error: `bridge status: ${err.message}` });
@@ -35,27 +63,34 @@ function agents() {
 		} catch {
 			return done({ ok: false, error: "bridge status: not JSON" });
 		}
-		const sessions = (status.sessions ?? [])
-			.filter((s) => s.harness !== CLIENT)
-			.map((s) => ({
-				id: s.local_id,
-				harness: s.harness ?? "?",
-				cwd: s.cwd ?? "",
-				attached: !!s.attached,
-				build: s.build ?? "",
-				places: (s.places ?? []).map((p) => ({
-					name: p.name,
-					realm: p.realm,
-					karta: p.karta,
-					primary: !!p.primary,
-					listening: !!p.listening,
-					satellite: !!p.satellite_of,
-					last: p.last_work_at ?? null,
-					pending: p.pulse?.pending ?? null,
-				})),
-			}));
-		done({ ok: true, daemon: status.daemon?.build ?? null, sessions });
+		parents((up) => report(status, up));
 	});
+}
+
+function report(status, up) {
+	const sessions = (status.sessions ?? [])
+		.filter((s) => s.harness !== CLIENT)
+		.map((s) => ({
+			id: s.local_id,
+			harness: s.harness ?? "?",
+			cwd: s.cwd ?? "",
+			attached: !!s.attached,
+			build: s.build ?? "",
+			chain: typeof s.thin_pid === "number" ? chainOf(up, s.thin_pid) : [],
+			places: (s.places ?? []).map((p) => ({
+				name: p.name,
+				realm: p.realm,
+				karta: p.karta,
+				primary: !!p.primary,
+				listening: !!p.listening,
+				satellite: !!p.satellite_of,
+				last: p.last_work_at ?? null,
+				pending: p.pulse?.pending ?? null,
+				orchestra: !!p.orchestra,
+				key: watchKey(p.name ?? "", p.karta ?? "", p.realm ?? ""),
+			})),
+		}));
+	done({ ok: true, daemon: status.daemon?.build ?? null, sessions });
 }
 
 // A minimal MCP stdio client of the bridge, limited to the tools the panel reads.

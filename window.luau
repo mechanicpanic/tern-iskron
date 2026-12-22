@@ -5,11 +5,15 @@
 local tern = require("tern")
 local ui = tern.ui
 
+-- `key`: the place's watchdog key; `orchestra`: a seat the bridge's orchestrator launched and wakes itself.
 type Place = {
 	name: string, realm: string, karta: string?, primary: boolean, listening: boolean,
-	satellite: boolean, last: string?, pending: number?,
+	satellite: boolean, last: string?, pending: number?, orchestra: boolean?, key: string?,
 }
-type Session = { id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place } }
+-- `chain`: the pids above the session's bridge process, which pass through its agent pane's pid.
+type Session = {
+	id: string, harness: string, cwd: string, attached: boolean, build: string, places: { Place }, chain: { number }?,
+}
 -- `stale`: nobody leads the case or nobody sits in it, so nothing in it moves.
 type Case = { n: number, title: string, state: string, at: string, rest: string?, stale: boolean?, lead: string? }
 -- An item addressed to a seat the human holds himself: an invitation into a case, a question, a proposal to close.
@@ -94,6 +98,9 @@ for _, candidate in { "/opt/homebrew/bin/node", "/usr/local/bin/node", HOME .. "
 		break
 	end
 end
+
+local alarm = require("./alarm")
+alarm.init(NODE)
 
 local sessions: { Session } = {}
 local agents_error: string? = nil
@@ -311,6 +318,10 @@ end
 -- names the harness. The bridge reports no pane, so two such panes in one directory are told apart only by order;
 -- `taken` keeps one pane from being claimed by two sessions in the same render.
 local function pane_of(cx: WindowCx, s: Session, taken: { [number]: boolean }): number?
+	local exact = alarm.pane_for(cx, s)
+	if exact and not taken[exact] then
+		return exact
+	end
 	local words = words_of(s.harness)
 	local ok, list = pcall(function()
 		return cx.agents:list()
@@ -1359,6 +1370,9 @@ local function load_agents()
 		if value then
 			sessions = value.sessions or {}
 			agents_error = nil
+			if cx then
+				alarm.sync(cx, sessions)
+			end
 		else
 			agents_error = "Мост: " .. tostring(err)
 		end
@@ -1843,7 +1857,28 @@ local function background_agents(_cx: WindowCx?)
 	end
 	tern.timer(FLEET_MS, background_agents)
 end
+-- The alarm hands kept frames to idle agents every 5 s and reads the sessions every 15 s; with the panel open they
+-- are read every 5 s anyway.
+local ALARM_MS = 5000
+local ALARM_READ_MS = 15000
+local alarm_since = 0
+local function alarm_tick(cx: WindowCx?)
+	if cx then
+		alarm.deliver(cx)
+	end
+	alarm_since += ALARM_MS
+	if alarm_since >= ALARM_READ_MS then
+		alarm_since = 0
+		if not polling and not alarm.summary().off then
+			load_agents()
+		end
+	end
+	tern.timer(ALARM_MS, alarm_tick)
+end
 local function start(cx: WindowCx?)
+	if cx then
+		alarm.sweep(cx)
+	end
 	if cx and canvas_pane(cx) then
 		poll(cx)
 	end
@@ -1856,10 +1891,29 @@ local function start(cx: WindowCx?)
 		end
 		tern.timer(IDLE_CASES_MS, background_tick)
 		tern.timer(FLEET_MS, background_agents)
+		tern.timer(ALARM_MS, alarm_tick)
 	end
 end
 tern.on("window_start", start)
 tern.timer(0, start)
+tern.on("unload", function(_cx: WindowCx?)
+	alarm.unload()
+end)
+tern.on("process_exit", function(ev: any, _cx: WindowCx?)
+	alarm.process_exit(ev)
+end)
+
+tern.command({
+	id = "alarm",
+	title = "Iskron: будильник вкл/выкл",
+	icon = "user",
+	run = function(cx)
+		local off = not alarm.summary().off
+		alarm.set_off(off, cx, sessions)
+		cx:toast("info", if off then "Будильник Искрона выключен" else "Будильник Искрона включён",
+			if off then "Агентов в Tern кадры больше не будят" else "Кадр месту агента в Tern будит его, когда он свободен")
+	end,
+})
 
 -- The widget bar's Iskron widget: what waits for you; resting the pointer on it shows a card with what waits,
 -- the agents and the cases that move, each a button; a click opens the panel.
@@ -1980,6 +2034,20 @@ local function widget_card(): { any }
 		table.insert(rows, row)
 	end
 
+	local a = alarm.summary()
+	local alarm_text = if a.off then "выключен"
+		elseif a.kept > 0 then "ждут кадры: " .. tostring(a.kept)
+		elseif a.seats == 0 then "мест в Tern нет"
+		elseif a.woke then "будил " .. a.woke
+		else "слушает " .. tostring(a.listening) .. " из " .. tostring(a.seats)
+	table.insert(rows, {
+		id = "alarm",
+		label = "Будильник",
+		text = clip(alarm_text, CARD_TEXT),
+		tone = if a.kept > 0 then "warn" else "muted",
+		actions = { { id = "toggle", label = if a.off then "вкл" else "выкл" } },
+	})
+
 	local moving: { { realm: string, c: Case } } = {}
 	for _, r in realms or {} do
 		for _, c in r.open or {} do
@@ -2036,6 +2104,10 @@ tern.on("widget_action", function(ev: any, cx: WindowCx): boolean?
 		return false
 	end
 	local row: string = ev.row or ""
+	if row == "alarm" then
+		alarm.set_off(not alarm.summary().off, cx, sessions)
+		return true
+	end
 	if row == "panel" and ev.act == "refresh" then
 		load_agents()
 		load_fleet()

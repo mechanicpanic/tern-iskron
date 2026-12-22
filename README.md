@@ -16,9 +16,17 @@ Each section, and each graph's card under **Дела**, folds and unfolds with a
 
 This machine's sessions refresh every 5 s from the local bridge daemon (no network) while the panel is open, and every machine's places every minute (they cost no Iskron usage, measured 2026-12-21); cases every 10 min through the bridge while it is open, every 30 min while it is closed (for the widget), and at once on «обновить». With the panel closed, the widget's agents and places refresh every minute. Every cases read counts against your Iskron usage (`iskron_me usage`), about 30 units each.
 
+## Будильник
+
+An Iskron frame for the seat of an agent running in a Tern pane (Claude Code, Codex, Antigravity…) wakes that agent: once its pane is idle, the frames go to it as one prompt, `[iskron frame · graph · #role · name]`, oldest first, with a line telling it not to start a watchdog of its own. Without this, such an agent sleeps until its own `watchdog-exit` or Monitor exits, and that watchdog has to be re-armed inside every turn.
+
+For each such seat nobody listens to, the plugin runs `iskron-bridge.mjs watchdog-exit <key>` as its child and re-arms it after every frame, like the BB plugin (`iskron-ai/skills`, `extensions/bb-iskron`). Frames wait in the plugin's `tern.kv` until the agent takes them, so a frame survives a busy agent, a plugin reload or a Tern restart. A seat is matched to its pane by process: the bridge session's parent chain passes through the pid Tern reports for the agent's pane. Left alone: pi/omp and OpenCode, which hear their frames themselves, seats of the bridge's orchestrator, subagents' seats, and seats someone already listens to. With two windows, the one that last read the sessions wakes the agents.
+
+The widget's card shows its state (`слушает N из M`, `ждут кадры: N`, `будил <name> в HH:MM`) with **выкл** / **вкл**; the palette has **Iskron: будильник вкл/выкл**. It works while Tern runs, without the panel open; it reads the local sessions every 15 s.
+
 ## How it works
 
-`window.luau` draws a Tern canvas and runs `iskron.mjs` with node. `iskron.mjs agents` reads `iskron-bridge.mjs status --json`; `fleet`, `cases`, `read`, `node`, `graph`, `search` and `questions` start the bridge as an MCP stdio server limited to the read calls `iskron_realm`, `iskron_case`, `iskron_orient`, `iskron_me`, `iskron_look`, `iskron_search` and `iskron_channel` (only its `list`), under the client name `tern-iskron`, which the agents list leaves out. The bridge is `~/.iskron-bridge/iskron-bridge.mjs`, or `ISKRON_BRIDGE_PATH` in Tern's environment.
+`window.luau` draws a Tern canvas and runs `iskron.mjs` with node; `alarm.luau` is the alarm. `iskron.mjs agents` reads `iskron-bridge.mjs status --json`; `fleet`, `cases`, `read`, `node`, `graph`, `search` and `questions` start the bridge as an MCP stdio server limited to the read calls `iskron_realm`, `iskron_case`, `iskron_orient`, `iskron_me`, `iskron_look`, `iskron_search` and `iskron_channel` (only its `list`), under the client name `tern-iskron`, which the agents list leaves out. The bridge is `~/.iskron-bridge/iskron-bridge.mjs`, or `ISKRON_BRIDGE_PATH` in Tern's environment.
 
 ## Install
 
